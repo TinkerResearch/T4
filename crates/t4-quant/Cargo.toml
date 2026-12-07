@@ -1,0 +1,13 @@
+[package]
+name = "t4-quant"
+description = "T4 quantization engine: int8 per-tensor/per-channel, group-wise packed INT4/NF4, quantized matmul kernels, 8-bit AdamW state (Phase 7)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+t4-core = { workspace = true }
+t4-tensor = { workspace = true }
+serde = { workspace = true }

@@ -1,0 +1,16 @@
+[package]
+name = "t4-distributed"
+description = "T4 distributed engine: TCP process groups, ring all-reduce collectives, data-parallel gradient sync, sharded checkpoints (Phase 9)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+t4-core = { workspace = true }
+t4-tensor = { workspace = true }
+t4-autograd = { workspace = true }
+t4-export = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

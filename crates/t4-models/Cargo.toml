@@ -1,0 +1,20 @@
+[package]
+name = "t4-models"
+description = "T4 model engine: provisional architecture configs (safetensors loading + weight mapping land in Phase 4)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+t4-core = { workspace = true }
+t4-tensor = { workspace = true }
+t4-autograd = { workspace = true }
+t4-export = { workspace = true }
+t4-quant = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+t4-optim = { workspace = true }

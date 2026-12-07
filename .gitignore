@@ -1,0 +1,26 @@
+# Rust
+/target
+**/target
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+python/t4/*.so
+python/t4/*.abi3.so
+dist/
+wheels/
+
+# Build artifacts
+build/
+*.o
+*.a
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Local scratch
+scratch/

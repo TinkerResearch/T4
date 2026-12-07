@@ -1,0 +1,20 @@
+[package]
+name = "t4-kernels"
+description = "T4 kernel engine: CUDA kernel sources, CMake/nvcc build integration, CPU reference hooks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+t4-core = { workspace = true }
+t4-cuda = { workspace = true }
+t4-tensor = { workspace = true }
+
+[features]
+default = []
+# Compile the CUDA kernel library (requires nvcc + CUDA toolkit; see
+# kernels/README.md). Without this feature the crate builds CPU-only and
+# kernel launches report NotImplemented with the reason.
+cuda-kernels = []

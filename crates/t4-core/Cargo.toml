@@ -1,0 +1,11 @@
+[package]
+name = "t4-core"
+description = "T4 core: devices, dtypes, shapes, broadcasting rules, error types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }

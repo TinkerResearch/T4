@@ -1,0 +1,96 @@
+# The `t4` Command Line
+
+The Phase 11 ecosystem front door: a zero-dependency binary (`crates/t4-cli`)
+that drives the same engines the Rust suites and the Python bindings use —
+model loading, generation, fine-tuning, and export, one command each. Every
+failure prints the library's own honest error and exits non-zero.
+
+## `t4 info`
+
+```console
+$ t4 info
+t4 0.1.0 (rust engine, CPU reference backend)
+CUDA: not available on this machine (CPU backend active)
+supported architectures (validated end to end): gpt, llama, mistral, qwen
+python: native extension t4_native (Tensor, Var, T4Model, Trainer) — `import t4` after `maturin develop`
+export: GGUF (llama family) + HF safetensors — `t4 export --help`
+```
+
+The GPU lines are the same probes `t4.cuda_available()` makes — a driver
+and device enumeration, never a fabricated "CUDA: yes".
+
+## `t4 generate`
+
+```console
+$ t4 generate --model /path/to/model --text "The capital of France is" --max-new-tokens 24
+loaded /path/to/model (1234567 parameters, 26 layers, hidden 896)
+continuation tokens: [...]
+continuation text:    " Paris, and it has been so for centuries..."
+```
+
+`--ids 1,2,3` bypasses the tokenizer when the model directory has no
+`tokenizer.json` (the continuation is then printed as token ids).
+
+## `t4 train`
+
+```console
+$ t4 train --model ./model --data data.jsonl --mode lora \
+           --epochs 3 --batch-size 2 --grad-accum 4 --lr 2e-4 --seq-len 64 \
+           --out runs/exp1 --export gguf
+loaded ./model: 1234567 parameters, 26 layers, hidden 896
+mode: LoRA (rank 8, alpha 16) — 364 adapters, 720896 adapter elements, base frozen
+dataset: 1200 records -> 118 blocks of 64 -> 59 batches of [2, 64]
+epoch mean losses: 2.8134 -> 2.5402 -> 2.4617 (42 optimizer steps, 118 micro-batches)
+adapter directory: runs/exp1/adapter
+merged 364 adapters for export
+exported runs/exp1/model.gguf: 190 tensors, 1234567 parameters, ... tensor bytes
+```
+
+What the flags do (all of them funnel into the same `TrainerConfig` the
+Rust engine takes):
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--mode` | `lora` | `full` \| `lora` \| `qlora` |
+| `--epochs`, `--batch-size`, `--grad-accum` | 3 / 2 / 4 | the loop shape |
+| `--lr`, `--optimizer` | 2e-4 / `adamw` | AdamW or `adamw8bit` |
+| `--seq-len` | 64 | the token-block length the dataset packs to |
+| `--lora-rank`, `--lora-alpha`, `--lora-seed` | 8 / 16 / 7 | the adapter recipe |
+| `--qlora-group`, `--qlora-scheme`, `--qlora-dq` | 64 / `nf4` / off | the 4-bit base |
+| `--out` | `t4-output` | checkpoints, the adapter directory, and exports |
+| `--export` | off | after training, merge adapters and export `gguf` \| `safetensors` |
+
+Full mode writes the trained model itself (`{out}/model`, a HF directory
+reloading through `t4_models::from_pretrained`); LoRA/QLoRA modes write
+the adapter directory (`{out}/adapter`) — merge-on-export is what `--export`
+does. `--mode full` refuses a checkpoint that still carries adapters, and
+`--mode lora`/`qlora` inject them at load time exactly like the Rust
+suites.
+
+## `t4 export`
+
+```console
+$ t4 export --model ./model --adapter ./trained-adapter --out model.gguf --format gguf --name my-model
+loaded ./model: 1234567 parameters
+merged 364 adapters from ./trained-adapter
+exported model.gguf: 190 tensors, 1234567 parameters, ... tensor bytes, 14 metadata entries
+```
+
+* `--adapter DIR` merges a trained adapter first (LoRA or QLoRA — the
+  presence of `quant_config.json` selects which).
+* `--format safetensors` writes a HF directory (`config.json` +
+  `model.safetensors`) that `from_pretrained` — Rust or Python — reloads.
+* `--f16` halves the GGUF payload (see [Export](export.md)).
+
+## `t4 bench`
+
+Quick CPU matmul timings at chosen sizes (`--sizes 256,512`); the full
+methodology and kernel-level tables are [BENCHMARKS.md](../BENCHMARKS.md)
+and `cargo run -p t4-bench`.
+
+## Where the binary comes from
+
+`cargo build -p t4-cli` (workspace builds it with everything else). The
+integration tests in `crates/t4-cli/tests/cli.rs` run the real binary as a
+subprocess over a synthetic checkpoint — the same testing doctrine as the
+distributed suite's self-spawning processes.

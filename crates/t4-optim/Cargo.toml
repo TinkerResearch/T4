@@ -1,0 +1,13 @@
+[package]
+name = "t4-optim"
+description = "T4 optimizers: SGD + AdamW (bias-corrected, decoupled wd, checkpointable state); Adafactor/8-bit staged for later phases"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+t4-core = { workspace = true }
+t4-tensor = { workspace = true }
+t4-autograd = { workspace = true }

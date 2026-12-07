@@ -1,0 +1,28 @@
+[package]
+name = "t4-cli"
+description = "The t4 command line (info, generate, train, export, bench) — Phase 11 ecosystem front door"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "t4"
+path = "src/main.rs"
+
+[dependencies]
+t4-core = { workspace = true }
+t4-tensor = { workspace = true }
+t4-autograd = { workspace = true }
+t4-cuda = { workspace = true }
+t4-models = { workspace = true }
+t4-trainer = { workspace = true }
+t4-data = { workspace = true }
+t4-export = { workspace = true }
+t4-optim = { workspace = true }
+t4-quant = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

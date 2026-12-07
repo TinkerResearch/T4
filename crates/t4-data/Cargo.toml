@@ -1,0 +1,14 @@
+[package]
+name = "t4-data"
+description = "T4 data engine: JSONL reader + tokenization/packing/batching for causal-LM training (Phase 5)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+t4-core = { workspace = true }
+t4-tensor = { workspace = true }
+t4-models = { workspace = true }
+serde_json = { workspace = true }

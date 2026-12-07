@@ -1,0 +1,21 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "t4"
+version = "1.0.0"
+description = "T4 — Train Smarter. Train Faster. Independent LLM training acceleration framework (Rust core)."
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [{ name = "T4 Contributors" }]
+readme = "../README.md"
+
+[tool.maturin]
+# The Rust crate for the native extension.
+manifest-path = "../crates/t4-python/Cargo.toml"
+# Pure-Python package lives next to this file (python/t4/); maturin is
+# meant to run from this directory: `maturin build --release`.
+python-source = "."
+# The extension module inside the t4 package (crate lib name: t4_native).
+module-name = "t4.t4_native"

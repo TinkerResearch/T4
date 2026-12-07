@@ -1,0 +1,32 @@
+[package]
+name = "t4-python"
+description = "T4 native Python extension (PyO3): Tensor + Var (autograd) exposed to Python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "t4_native"
+crate-type = ["cdylib", "rlib"]
+
+# maturin enables this for the wheel build (the cdylib must not link
+# libpython); cargo test keeps it off (the rlib/test build links python
+# normally). This is the standard PyO3 packaging split.
+[features]
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+t4-core = { workspace = true }
+t4-tensor = { workspace = true }
+t4-autograd = { workspace = true }
+t4-cuda = { workspace = true }
+t4-optim = { workspace = true }
+t4-models = { workspace = true }
+t4-trainer = { workspace = true }
+t4-data = { workspace = true }
+t4-export = { workspace = true }
+t4-quant = { workspace = true }
+t4-rl = { workspace = true }
+pyo3 = { workspace = true }

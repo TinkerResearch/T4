@@ -1,0 +1,18 @@
+[package]
+name = "t4-rl"
+description = "T4 RL engine: reward modeling (Bradley-Terry), DPO, GRPO and PPO over the CausalLM seams (Phase 10)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+t4-core = { workspace = true }
+t4-tensor = { workspace = true }
+t4-autograd = { workspace = true }
+t4-optim = { workspace = true }
+t4-models = { workspace = true }
+t4-trainer = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

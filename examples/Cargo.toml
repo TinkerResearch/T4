@@ -1,0 +1,25 @@
+[package]
+name = "t4-examples"
+description = "Runnable T4 examples (tensors, autograd, MLP training, CUDA probing, transformer block distillation, model loading, fine-tuning, QLoRA, GPU optimization, distributed data-parallel training)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+t4-core = { workspace = true }
+t4-tensor = { workspace = true }
+t4-autograd = { workspace = true }
+t4-cuda = { workspace = true }
+t4-optim = { workspace = true }
+t4-trainer = { workspace = true }
+t4-data = { workspace = true }
+t4-models = { workspace = true }
+t4-export = { workspace = true }
+t4-quant = { workspace = true }
+t4-distributed = { workspace = true }
+t4-rl = { workspace = true }
+t4-kernels = { workspace = true }
+serde_json = { workspace = true }

@@ -1,0 +1,19 @@
+[package]
+name = "t4-trainer"
+description = "T4 training engine (Phase 5): causal-LM loss loop, AdamW + LR schedules, gradient accumulation/clipping, checkpoint/recovery; Phase 9: data-parallel train_distributed over a process group"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+t4-core = { workspace = true }
+t4-tensor = { workspace = true }
+t4-distributed = { workspace = true }
+t4-autograd = { workspace = true }
+t4-models = { workspace = true }
+t4-optim = { workspace = true }
+t4-export = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

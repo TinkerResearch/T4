@@ -1,0 +1,12 @@
+[package]
+name = "t4-cuda"
+description = "T4 CUDA layer: dynamic driver-API bindings, device enumeration, contexts, GPU memory (graceful without NVIDIA driver)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+t4-core = { workspace = true }
+t4-tensor = { workspace = true }

@@ -1,0 +1,17 @@
+[package]
+name = "t4-bench"
+description = "T4 benchmark harness (CPU reference backend). Reproducible, no fabricated numbers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+t4-core = { workspace = true }
+t4-tensor = { workspace = true }
+t4-autograd = { workspace = true }
+t4-optim = { workspace = true }
+t4-quant = { workspace = true }
+t4-distributed = { workspace = true }

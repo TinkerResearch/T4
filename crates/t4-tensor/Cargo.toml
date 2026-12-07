@@ -1,0 +1,11 @@
+[package]
+name = "t4-tensor"
+description = "T4 tensor engine: typed storage, views, broadcasting ops, matmul, reductions (CPU reference backend)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+t4-core = { workspace = true }

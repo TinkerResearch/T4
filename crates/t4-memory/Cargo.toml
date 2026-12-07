@@ -1,0 +1,18 @@
+[package]
+name = "t4-memory"
+description = "T4 memory engine: host/device pools, lifetime tracking, peak usage, fragmentation metrics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+t4-core = { workspace = true }
+
+[features]
+cuda = ["t4-cuda"]
+
+[dependencies.t4-cuda]
+workspace = true
+optional = true

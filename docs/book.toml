@@ -1,0 +1,8 @@
+[book]
+title = "T4 — Train Smarter. Train Faster."
+authors = ["T4 Contributors"]
+description = "User and developer documentation for the T4 LLM training acceleration framework."
+src = "src"
+
+[output.html]
+default-theme = "navy"

@@ -1,0 +1,108 @@
+[package]
+name = "t4-testsuite"
+description = "T4 integration & GPU test suites (unit tests live in the crates' #[cfg(test)] modules)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[test]]
+name = "integration_finetune"
+path = "integration/finetune.rs"
+
+[[test]]
+name = "integration_lora"
+path = "integration/lora.rs"
+
+[[test]]
+name = "integration_qlora"
+path = "integration/qlora.rs"
+
+[[test]]
+name = "integration_tensor_engine"
+path = "integration/tensor_engine.rs"
+
+[[test]]
+name = "integration_autograd"
+path = "integration/autograd.rs"
+
+[[test]]
+name = "integration_train_mlp"
+path = "integration/train_mlp.rs"
+
+[[test]]
+name = "gpu_smoke"
+path = "gpu/gpu_smoke.rs"
+
+[[test]]
+name = "gpu_phase3"
+path = "gpu/gpu_phase3.rs"
+
+[[test]]
+name = "gpu_phase6"
+path = "gpu/gpu_phase6.rs"
+
+[[test]]
+name = "gpu_phase7"
+path = "gpu/gpu_phase7.rs"
+
+[[test]]
+name = "gpu_phase8"
+path = "gpu/gpu_phase8.rs"
+
+[[test]]
+name = "integration_phase8"
+path = "integration/phase8.rs"
+
+[[test]]
+name = "integration_transformer_block"
+path = "integration/transformer_block.rs"
+
+[[test]]
+name = "integration_model_loading"
+path = "integration/model_loading.rs"
+
+[[test]]
+name = "integration_distributed"
+path = "integration/distributed.rs"
+
+[[test]]
+name = "integration_rl"
+path = "integration/rl.rs"
+
+[[test]]
+name = "integration_vlm"
+path = "integration/vlm.rs"
+
+[[test]]
+name = "integration_export"
+path = "integration/export.rs"
+
+[[test]]
+name = "integration_python_api"
+path = "integration/python_api.rs"
+
+[[test]]
+name = "integration_python_rl_api"
+path = "integration/python_rl_api.rs"
+
+[dependencies]
+t4-core = { workspace = true }
+t4-tensor = { workspace = true }
+t4-autograd = { workspace = true }
+t4-cuda = { workspace = true }
+t4-kernels = { workspace = true }
+t4-optim = { workspace = true }
+t4-trainer = { workspace = true }
+t4-data = { workspace = true }
+t4-quant = { workspace = true }
+t4-models = { workspace = true }
+t4-export = { workspace = true }
+t4-distributed = { workspace = true }
+t4-rl = { workspace = true }
+serde_json = { workspace = true }

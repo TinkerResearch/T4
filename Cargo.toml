@@ -1,0 +1,59 @@
+# T4 — Train Smarter. Train Faster.
+#
+# Independent LLM training acceleration framework.
+# Root workspace manifest. Crates are added to `members` as they are
+# implemented (see IMPLEMENTATION_STATUS.md for the phase plan).
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/t4-core",
+    "crates/t4-tensor",
+    "crates/t4-autograd",
+    "crates/t4-cuda",
+    "crates/t4-kernels",
+    "crates/t4-memory",
+    "crates/t4-quant",
+    "crates/t4-optim",
+    "crates/t4-trainer",
+    "crates/t4-models",
+    "crates/t4-data",
+    "crates/t4-distributed",
+    "crates/t4-rl",
+    "crates/t4-export",
+    "tests",
+    "benchmarks",
+    "examples",
+    "crates/t4-python",
+    "crates/t4-cli",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["T4 Contributors"]
+rust-version = "1.75"
+
+[workspace.dependencies]
+t4-core = { path = "crates/t4-core", version = "1.0.0" }
+t4-tensor = { path = "crates/t4-tensor", version = "1.0.0" }
+t4-autograd = { path = "crates/t4-autograd", version = "1.0.0" }
+t4-cuda = { path = "crates/t4-cuda", version = "1.0.0" }
+t4-kernels = { path = "crates/t4-kernels", version = "1.0.0" }
+t4-memory = { path = "crates/t4-memory", version = "1.0.0" }
+t4-quant = { path = "crates/t4-quant", version = "1.0.0" }
+t4-optim = { path = "crates/t4-optim", version = "1.0.0" }
+t4-trainer = { path = "crates/t4-trainer", version = "1.0.0" }
+t4-models = { path = "crates/t4-models", version = "1.0.0" }
+t4-data = { path = "crates/t4-data", version = "1.0.0" }
+t4-distributed = { path = "crates/t4-distributed", version = "1.0.0" }
+t4-rl = { path = "crates/t4-rl", version = "1.0.0" }
+t4-export = { path = "crates/t4-export", version = "1.0.0" }
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: f64 JSON values must round-trip bit-exactly — the
+# trainer checkpoints (loss curves, LR, config floats) and model configs
+# depend on it; serde_json's default parser can be 1 ulp off otherwise.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "2"
+pyo3 = { version = "0.23", features = ["abi3-py38"] }

@@ -1,0 +1,53 @@
+name: t4-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-cpu:
+    name: Rust (CPU-only, no CUDA)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build (CPU-only)
+        run: cargo build --workspace --all-targets
+      - name: Tests
+        run: cargo test --workspace
+
+  python:
+    name: Python bindings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install maturin
+      - name: Build wheel
+        run: cd python && maturin build --release -i python3 --features extension-module
+      - name: Install and smoke test
+        run: |
+          pip install --no-index --find-links=target/wheels t4
+          python tests/python_smoke.py
+
+  benchmarks-compile:
+    name: Benchmarks compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build -p t4-bench --release
+      - run: ./target/release/t4-bench | head -5
+
+  # GPU jobs are added with Phase 8 (self-hosted/colab-provisioned runners
+  # with NVIDIA hardware); CPU jobs above stay the merge gate until then.
