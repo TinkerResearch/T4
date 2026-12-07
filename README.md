@@ -51,4 +51,4 @@ model.to_gguf("model.gguf")  # llama.cpp-compatible export
 - [BENCHMARKS.md](BENCHMARKS.md): only numbers we actually measured
 - [CHANGELOG.md](CHANGELOG.md)
 
-MIT licensed, see [LICENSE](LICENSE] for more information.
+MIT licensed, see [LICENSE](LICENSE) for more information.
