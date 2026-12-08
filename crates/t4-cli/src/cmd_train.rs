@@ -149,8 +149,8 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 
     // ---- data pipeline ----------------------------------------------------
-    let tok_path = format!("{model_dir}/tokenizer.json");
-    let tok = t4_models::Tokenizer::from_file(&tok_path)?;
+    let tok_path = std::path::Path::new(model_dir).join("tokenizer.json");
+    let tok = t4_models::Tokenizer::from_file(&tok_path.to_string_lossy())?;
     let records = t4_data::read_jsonl(data_path)?;
     let seqs = t4_data::tokenize_records(&records, &tok)?;
     // nanoGPT-style packing with the byte-level space separator when the
@@ -202,21 +202,27 @@ pub fn run(args: &[String]) -> Result<()> {
     // ---- adapter artifacts + optional merged export --------------------------
     match mode {
         Mode::Lora => {
-            let adapter_dir = format!("{out_dir}/adapter");
+            let adapter_dir = std::path::Path::new(&out_dir).join("adapter");
+            let adapter_dir = adapter_dir.to_string_lossy().into_owned();
             t4_models::lora::save_lora_adapter(&model, &adapter_dir)?;
             println!("adapter directory: {adapter_dir}");
         }
         Mode::Qlora => {
-            let adapter_dir = format!("{out_dir}/adapter");
+            let adapter_dir = std::path::Path::new(&out_dir).join("adapter");
+            let adapter_dir = adapter_dir.to_string_lossy().into_owned();
             t4_models::qlora::save_qlora_adapter(&model, &adapter_dir)?;
             println!("qlora adapter directory: {adapter_dir}");
         }
         Mode::Full => {
-            let ckpt = format!("{out_dir}/model");
+            let ckpt = std::path::Path::new(&out_dir).join("model");
+            let ckpt = ckpt.to_string_lossy().into_owned();
             let report = t4_models::export::to_safetensors(&model, &ckpt)?;
+            let tok = t4_models::export::copy_tokenizer(model_dir, &ckpt)?;
             println!(
-                "final model: {ckpt} ({} tensors, {} parameters)",
-                report.tensors, report.parameters
+                "final model: {ckpt} ({} tensors, {} parameters{})",
+                report.tensors,
+                report.parameters,
+                if tok { " + tokenizer" } else { "" }
             );
         }
     }
@@ -236,7 +242,8 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         match fmt {
             "gguf" => {
-                let path = format!("{out_dir}/model.gguf");
+                let path = std::path::Path::new(&out_dir).join("model.gguf");
+                let path = path.to_string_lossy().into_owned();
                 let r = t4_models::export::to_gguf(&model, &path, "t4-model", false)?;
                 println!(
                     "exported {path}: {} tensors, {} bytes ({})",

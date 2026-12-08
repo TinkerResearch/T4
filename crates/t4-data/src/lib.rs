@@ -20,6 +20,8 @@ use t4_core::{DType, Error, Result, Shape};
 use t4_models::Tokenizer;
 use t4_tensor::Tensor;
 
+pub mod demo;
+
 /// One record of a JSONL dataset (arbitrary JSON object).
 pub type DatasetRecord = serde_json::Value;
 
@@ -31,7 +33,7 @@ pub fn read_jsonl(path: &str) -> Result<Vec<DatasetRecord>> {
     let reader = BufReader::new(f);
     let mut out = Vec::new();
     for (i, line) in reader.lines().enumerate() {
-        let line = line.map_err(|e| Error::Io(format!("{path}:{}", { e })))?;
+        let line = line.map_err(|e| Error::Io(format!("{path}:{}: {e}", i + 1)))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

@@ -1,0 +1,29 @@
+[package]
+name = "t4-studio"
+description = "T4 Studio — a native desktop app for fine-tuning LLMs (Windows, macOS, Linux)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "t4-studio"
+path = "src/main.rs"
+
+[dependencies]
+t4-core = { workspace = true }
+t4-cuda = { workspace = true }
+t4-data = { workspace = true }
+t4-export = { workspace = true }
+t4-models = { workspace = true }
+t4-quant = { workspace = true }
+t4-trainer = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+eframe = { workspace = true }
+egui = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Console"] }

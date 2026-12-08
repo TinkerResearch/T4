@@ -2,7 +2,7 @@
 #
 # Independent LLM training acceleration framework.
 # Root workspace manifest. Crates are added to `members` as they are
-# implemented (see IMPLEMENTATION_STATUS.md for the phase plan).
+# implemented (see AGENTS.md and docs/src/roadmap.md for the phase plan).
 
 [workspace]
 resolver = "2"
@@ -26,34 +26,37 @@ members = [
     "examples",
     "crates/t4-python",
     "crates/t4-cli",
+    "crates/t4-studio",
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "MIT"
 authors = ["T4 Contributors"]
-rust-version = "1.75"
+rust-version = "1.85"
 
 [workspace.dependencies]
-t4-core = { path = "crates/t4-core", version = "1.0.0" }
-t4-tensor = { path = "crates/t4-tensor", version = "1.0.0" }
-t4-autograd = { path = "crates/t4-autograd", version = "1.0.0" }
-t4-cuda = { path = "crates/t4-cuda", version = "1.0.0" }
-t4-kernels = { path = "crates/t4-kernels", version = "1.0.0" }
-t4-memory = { path = "crates/t4-memory", version = "1.0.0" }
-t4-quant = { path = "crates/t4-quant", version = "1.0.0" }
-t4-optim = { path = "crates/t4-optim", version = "1.0.0" }
-t4-trainer = { path = "crates/t4-trainer", version = "1.0.0" }
-t4-models = { path = "crates/t4-models", version = "1.0.0" }
-t4-data = { path = "crates/t4-data", version = "1.0.0" }
-t4-distributed = { path = "crates/t4-distributed", version = "1.0.0" }
-t4-rl = { path = "crates/t4-rl", version = "1.0.0" }
-t4-export = { path = "crates/t4-export", version = "1.0.0" }
+t4-core = { path = "crates/t4-core", version = "1.0.1" }
+t4-tensor = { path = "crates/t4-tensor", version = "1.0.1" }
+t4-autograd = { path = "crates/t4-autograd", version = "1.0.1" }
+t4-cuda = { path = "crates/t4-cuda", version = "1.0.1" }
+t4-kernels = { path = "crates/t4-kernels", version = "1.0.1" }
+t4-quant = { path = "crates/t4-quant", version = "1.0.1" }
+t4-optim = { path = "crates/t4-optim", version = "1.0.1" }
+t4-trainer = { path = "crates/t4-trainer", version = "1.0.1" }
+t4-models = { path = "crates/t4-models", version = "1.0.1" }
+t4-data = { path = "crates/t4-data", version = "1.0.1" }
+t4-distributed = { path = "crates/t4-distributed", version = "1.0.1" }
+t4-rl = { path = "crates/t4-rl", version = "1.0.1" }
+t4-export = { path = "crates/t4-export", version = "1.0.1" }
 serde = { version = "1", features = ["derive"] }
+libloading = "0.8"
 # float_roundtrip: f64 JSON values must round-trip bit-exactly — the
 # trainer checkpoints (loss curves, LR, config floats) and model configs
 # depend on it; serde_json's default parser can be 1 ulp off otherwise.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 pyo3 = { version = "0.23", features = ["abi3-py38"] }
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+egui = "0.29"

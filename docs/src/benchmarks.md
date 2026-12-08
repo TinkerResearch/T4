@@ -1,6 +1,6 @@
 # Benchmark Methodology
 
-(Condensed from the repository's `BENCHMARKS.md`, the authoritative copy.)
+(Mirrors the repository's `BENCHMARKS.md`.)
 
 Rules:
 

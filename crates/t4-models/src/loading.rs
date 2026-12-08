@@ -33,15 +33,16 @@ const IGNORED_BUFFERS: &[&str] = &["self_attn.rotary_emb.inv_freq"];
 /// layout via `model.safetensors.index.json` (each shard read once, all
 /// `weight_map` entries must resolve).
 pub fn load_safetensors_weights(dir: &str) -> Result<BTreeMap<String, Tensor>> {
-    let single = format!("{dir}/model.safetensors");
-    let index = format!("{dir}/model.safetensors.index.json");
-    if std::path::Path::new(&single).exists() {
-        let f = read_file(&single)?;
+    let root = std::path::Path::new(dir);
+    let single = root.join("model.safetensors");
+    let index = root.join("model.safetensors.index.json");
+    if single.exists() {
+        let f = read_file(&single.to_string_lossy())?;
         return Ok(f.tensors.into_iter().collect());
     }
-    if std::path::Path::new(&index).exists() {
-        let raw =
-            std::fs::read_to_string(&index).map_err(|e| Error::Io(format!("{index}: {e}")))?;
+    if index.exists() {
+        let raw = std::fs::read_to_string(&index)
+            .map_err(|e| Error::Io(format!("{}: {e}", index.display())))?;
         let v: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| Error::Serde(format!("shard index: {e}")))?;
         let map = v
@@ -61,7 +62,8 @@ pub fn load_safetensors_weights(dir: &str) -> Result<BTreeMap<String, Tensor>> {
         }
         let mut out: BTreeMap<String, Tensor> = BTreeMap::new();
         for file in shards.keys() {
-            let path = format!("{dir}/{file}");
+            let path = root.join(file);
+            let path = path.to_string_lossy().into_owned();
             let f = read_file(&path)?;
             for (n, t) in f.tensors {
                 out.insert(n, t);
@@ -221,9 +223,9 @@ fn reject_leftovers(weights: &BTreeMap<String, Tensor>, family: &str) -> Result<
 /// Compute dtype is F32 (CPU math is f64-widened internally; BF16/F16
 /// checkpoints convert up on load).
 pub fn from_pretrained_dir(dir: &str) -> Result<CausalLM> {
-    let cfg_path = format!("{dir}/config.json");
-    let json =
-        std::fs::read_to_string(&cfg_path).map_err(|e| Error::Io(format!("{cfg_path}: {e}")))?;
+    let cfg_path = std::path::Path::new(dir).join("config.json");
+    let json = std::fs::read_to_string(&cfg_path)
+        .map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
     let cfg = ModelConfig::from_hf_json(&json)?;
     let weights = load_safetensors_weights(dir)?;
     match cfg.architecture {

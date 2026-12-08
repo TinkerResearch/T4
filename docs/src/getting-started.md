@@ -1,9 +1,32 @@
 # Getting Started
 
+## Fast path: demo workspace + Studio
+
+```bash
+cargo run -p t4-studio
+```
+
+On **Overview**, press **Create demo workspace**. That writes a tiny but
+real checkpoint and a JSONL dataset. Open **Fine-tune**, press **Start
+fine-tune**, and watch the loss curve; then export GGUF from the
+**Export** page. No download, account, GPU or Python environment needed.
+
+The same thing from the terminal:
+
+```bash
+cargo run -p t4-cli -- demo --out t4-demo
+cargo run -p t4-cli -- train --model t4-demo/model --data t4-demo/dataset.jsonl \
+    --mode lora --epochs 3 --seq-len 16 --out t4-demo/run
+cargo run -p t4-cli -- export --model t4-demo/model \
+    --adapter t4-demo/run/adapter --out t4-demo/model.gguf
+```
+
+See [T4 Studio](studio.md) and [Installation](installation.md).
+
 ## Rust
 
 ```bash
-git clone <repo> T4 && cd T4
+git clone https://github.com/TinkerResearch/T4.git T4 && cd T4
 cargo test --workspace          # full suite
 cargo run -p t4-examples --bin autograd_mlp
 ```

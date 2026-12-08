@@ -9,7 +9,7 @@ failure prints the library's own honest error and exits non-zero.
 
 ```console
 $ t4 info
-t4 0.1.0 (rust engine, CPU reference backend)
+t4 1.0.1 (rust engine, CPU reference backend)
 CUDA: not available on this machine (CPU backend active)
 supported architectures (validated end to end): gpt, llama, mistral, qwen
 python: native extension t4_native (Tensor, Var, T4Model, Trainer) — `import t4` after `maturin develop`
@@ -18,6 +18,24 @@ export: GGUF (llama family) + HF safetensors — `t4 export --help`
 
 The GPU lines are the same probes `t4.cuda_available()` makes — a driver
 and device enumeration, never a fabricated "CUDA: yes".
+
+## `t4 demo`
+
+Writes a tiny but real Qwen2-shaped checkpoint plus a JSONL dataset, so
+every other command can be tried with no download and no account:
+
+```console
+$ t4 demo --out t4-demo --records 120
+wrote demo checkpoint: t4-demo/model (2 layers, hidden 16, vocab 97)
+wrote demo dataset:    t4-demo/dataset.jsonl (120 records)
+
+next:
+  t4 train --model t4-demo/model --data t4-demo/dataset.jsonl --mode lora --epochs 3 --seq-len 16
+  t4 generate --model t4-demo/model --text "low" --max-new-tokens 4
+```
+
+The checkpoint has a real `tokenizer.json`, so `--text` works and the
+same directory can be opened in T4 Studio.
 
 ## `t4 generate`
 
@@ -85,7 +103,7 @@ exported model.gguf: 190 tensors, 1234567 parameters, ... tensor bytes, 14 metad
 ## `t4 bench`
 
 Quick CPU matmul timings at chosen sizes (`--sizes 256,512`); the full
-methodology and kernel-level tables are [BENCHMARKS.md](../BENCHMARKS.md)
+methodology and kernel-level tables are [benchmarks](benchmarks.md)
 and `cargo run -p t4-bench`.
 
 ## Where the binary comes from

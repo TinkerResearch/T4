@@ -257,8 +257,17 @@ pub use device_pool::DevicePool;
 mod tests {
     use super::*;
 
+    /// The process-wide counters are shared by every test in this module,
+    /// and `HostPool` mutates them, so the tests must not run concurrently.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn pool_reuses_blocks() {
+        let _guard = serial();
         let mut pool = HostPool::new();
         let a = pool.get(1024);
         pool.put(a);
@@ -275,6 +284,7 @@ mod tests {
 
     #[test]
     fn distinct_sizes_do_not_mix() {
+        let _guard = serial();
         let mut pool = HostPool::new();
         let a = pool.get(64);
         let b = pool.get(128);
@@ -288,6 +298,7 @@ mod tests {
 
     #[test]
     fn bucket_cap_bounds_memory() {
+        let _guard = serial();
         let mut pool = HostPool::new();
         // Hold 10 blocks simultaneously, then return them all.
         let held: Vec<Vec<u8>> = (0..10).map(|_| pool.get(256)).collect();
@@ -303,6 +314,7 @@ mod tests {
 
     #[test]
     fn fragmentation_detects_size_spray() {
+        let _guard = serial();
         let mut pool = HostPool::new();
         // Balanced spray: three size classes with equal cached bytes ->
         // the largest class holds 1/3 of cached bytes.
@@ -319,6 +331,7 @@ mod tests {
 
     #[test]
     fn global_stats_track_peak() {
+        let _guard = serial();
         let before = global_stats();
         record_alloc(4096);
         let mid = global_stats();

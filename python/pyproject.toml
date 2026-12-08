@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "t4"
-version = "1.0.0"
+version = "1.0.1"
 description = "T4 — Train Smarter. Train Faster. Independent LLM training acceleration framework (Rust core)."
 requires-python = ">=3.8"
 license = { text = "MIT" }

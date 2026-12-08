@@ -25,8 +25,8 @@ pub fn run(args: &[String]) -> Result<()> {
     );
 
     let ids: Vec<i64> = if let Some(text) = flags.get("text") {
-        let tok_path = format!("{model_dir}/tokenizer.json");
-        let tok = t4_models::Tokenizer::from_file(&tok_path)?;
+        let tok_path = std::path::Path::new(model_dir).join("tokenizer.json");
+        let tok = t4_models::Tokenizer::from_file(&tok_path.to_string_lossy())?;
         tok.encode(text)?
     } else if let Some(raw) = flags.get("ids") {
         raw.split(',')
@@ -58,9 +58,9 @@ pub fn run(args: &[String]) -> Result<()> {
     let new_ids = &out_ids[prompt_len..];
 
     // Decode the continuation if a tokenizer exists; always print the ids.
-    let tok_path = format!("{model_dir}/tokenizer.json");
-    if std::path::Path::new(&tok_path).exists() {
-        let tok = t4_models::Tokenizer::from_file(&tok_path)?;
+    let tok_path = std::path::Path::new(model_dir).join("tokenizer.json");
+    if tok_path.exists() {
+        let tok = t4_models::Tokenizer::from_file(&tok_path.to_string_lossy())?;
         let text = tok.decode(new_ids, true)?;
         println!("continuation tokens: {new_ids:?}");
         println!("continuation text:    {text:?}");
