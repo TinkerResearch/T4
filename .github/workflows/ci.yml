@@ -42,7 +42,7 @@ jobs:
           - os: ubuntu-latest
             platform: linux
             bundles: deb,appimage
-          - os: macos-latest
+          - os: macos-15-intel
             platform: macos
             bundles: dmg
           - os: windows-latest

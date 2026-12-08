@@ -4,9 +4,15 @@
   "version": "1.0.2",
   "identifier": "dev.t4.studio",
   "build": {
-    "beforeDevCommand": "cd ../t4-studio-ui && trunk serve --port 1420 --no-autoreload",
+    "beforeDevCommand": {
+      "script": "trunk serve --port 1420 --no-autoreload",
+      "cwd": "../t4-studio-ui"
+    },
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "cd ../t4-studio-ui && trunk build --release --dist ../t4-studio/dist",
+    "beforeBuildCommand": {
+      "script": "trunk build --release --dist ../t4-studio/dist",
+      "cwd": "../t4-studio-ui"
+    },
     "frontendDist": "dist"
   },
   "app": {
