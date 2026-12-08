@@ -34,11 +34,20 @@ jobs:
         run: cargo test --workspace
 
   desktop:
-    name: Desktop (${{ matrix.os }})
+    name: Desktop (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            bundles: deb,appimage
+          - os: macos-latest
+            platform: macos
+            bundles: dmg
+          - os: windows-latest
+            platform: windows
+            bundles: nsis
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -51,17 +60,38 @@ jobs:
           version: v0.22.2
       - name: Build Studio frontend
         run: cd crates/t4-studio-ui && trunk build --release --dist ../t4-studio/dist
-      - name: Linux windowing dependencies
+      - name: Linux windowing and bundling dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev patchelf libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev
       - name: Build CLI and Studio
         run: cargo build --locked -p t4-cli -p t4-studio
       - name: Studio tests (headless backend)
         run: cargo test --locked -p t4-studio
       - name: Headless end-to-end self-test
         run: cargo run --locked -p t4-studio -- --selftest
+      - name: Cache Tauri CLI
+        id: tauri_cli
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-tauri
+            ~/.cargo/bin/cargo-tauri.exe
+          key: ${{ runner.os }}-tauri-cli-v2
+      - name: Install Tauri CLI
+        if: steps.tauri_cli.outputs.cache-hit != 'true'
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Build and upload desktop bundles
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: crates/t4-studio
+          tauriScript: cargo tauri
+          args: --bundles ${{ matrix.bundles }}
+          uploadWorkflowArtifacts: true
+          workflowArtifactNamePattern: t4-studio-[platform]-[arch]-[bundle]
 
   python:
     name: Python bindings
@@ -79,6 +109,12 @@ jobs:
         run: |
           pip install --no-index --find-links=target/wheels t4
           python tests/python_smoke.py
+      - name: Upload Python wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: t4-python-wheel
+          path: target/wheels/*.whl
+          if-no-files-found: error
 
   benchmarks-compile:
     name: Benchmarks compile
