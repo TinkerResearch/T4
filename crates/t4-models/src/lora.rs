@@ -86,6 +86,9 @@ pub struct LoraConfig {
     pub target_modules: Vec<String>,
     #[serde(default = "default_seed")]
     pub seed: u64,
+    /// Dropout on the adapter input during training (`0.0` = off).
+    #[serde(default)]
+    pub dropout: f64,
 }
 
 impl Default for LoraConfig {
@@ -95,6 +98,7 @@ impl Default for LoraConfig {
             alpha: default_alpha(),
             target_modules: Vec::new(), // = all linear projections
             seed: default_seed(),
+            dropout: 0.0,
         }
     }
 }
@@ -116,6 +120,12 @@ impl LoraConfig {
             return Err(Error::InvalidArgument(format!(
                 "LoraConfig: alpha must be > 0, got {}",
                 self.alpha
+            )));
+        }
+        if !(self.dropout.is_finite() && (0.0..1.0).contains(&self.dropout)) {
+            return Err(Error::InvalidArgument(format!(
+                "LoraConfig: dropout must be in [0, 1), got {}",
+                self.dropout
             )));
         }
         Ok(())
@@ -161,6 +171,8 @@ pub struct LoraAdapter {
     pub in_features: usize,
     pub out_features: usize,
     pub orientation: WeightOrientation,
+    /// Training-time dropout probability on the adapter input.
+    pub dropout: f64,
 }
 
 impl LoraAdapter {
@@ -202,6 +214,7 @@ impl LoraAdapter {
             in_features,
             out_features,
             orientation,
+            dropout: 0.0,
         })
     }
 
@@ -215,7 +228,16 @@ impl LoraAdapter {
                 context: "LoRA delta expects a [N, in_features] activation".into(),
             });
         }
-        let xa = aops::matmul(x, &aops::transpose(&self.a, 0, 1)?)?; // [N, r]
+        let x_in = if self.dropout > 0.0 && t4_autograd::dropout_active() {
+            t4_autograd::dropout(
+                x,
+                self.dropout,
+                t4_autograd::dropout_seed().wrapping_add(self.a.id() as u64),
+            )?
+        } else {
+            x.clone()
+        };
+        let xa = aops::matmul(&x_in, &aops::transpose(&self.a, 0, 1)?)?; // [N, r]
         let xab = aops::matmul(&xa, &aops::transpose(&self.b, 0, 1)?)?; // [N, out]
         aops::mul_scalar(&xab, self.scale)
     }
@@ -426,8 +448,16 @@ pub(crate) fn llama_linear(
     w: &Var,
     bias: Option<&Var>,
     adapter: Option<&LoraAdapter>,
+    quantized: Option<&t4_quant::Quantized4>,
 ) -> Result<Var> {
-    let mut out = aops::matmul(x, &aops::transpose(w, 0, 1)?)?;
+    // Payload-only QLoRA: compute straight off the packed weight (no
+    // dense dequantized copy is resident); the frozen base needs no weight
+    // gradient, and the activation gradient is formed from a transient
+    // dequantization in the op's backward.
+    let mut out = match quantized {
+        Some(q) => crate::linear_4bit(x, q)?,
+        None => aops::matmul(x, &aops::transpose(w, 0, 1)?)?,
+    };
     if let Some(b) = bias {
         out = aops::add(&out, b)?; // [N, out] + [out] broadcast
     }
@@ -444,8 +474,15 @@ pub(crate) fn gpt_linear(
     w: &Var,
     bias: &Var,
     adapter: Option<&LoraAdapter>,
+    quantized: Option<&t4_quant::Quantized4>,
 ) -> Result<Var> {
-    let mut out = aops::add(&aops::matmul(x, w)?, bias)?;
+    // GPT-2 Conv1D weights are [in, out]; the quantized payload is
+    // canonicalized to [out, in] at quantization time, so the payload
+    // path computes x @ Wᵀᵀ = x @ W exactly like the dense path.
+    let mut out = match quantized {
+        Some(q) => aops::add(&crate::linear_4bit(x, q)?, bias)?,
+        None => aops::add(&aops::matmul(x, w)?, bias)?,
+    };
     if let Some(ad) = adapter {
         out = aops::add(&out, &ad.delta(x)?)?;
     }
@@ -545,7 +582,7 @@ pub(crate) fn inject_into_block<B: BlockLora>(
             .lora_weight(target)
             .expect("validated target has a weight")
             .dtype();
-        let adapter = LoraAdapter::new(
+        let mut adapter = LoraAdapter::new(
             in_f,
             out_f,
             config.rank,
@@ -554,6 +591,7 @@ pub(crate) fn inject_into_block<B: BlockLora>(
             dtype,
             orientation,
         )?;
+        adapter.dropout = config.dropout;
         block.push_adapter(target.clone(), adapter);
         created += 1;
     }
@@ -717,6 +755,7 @@ pub fn save_lora_adapter(model: &CausalLM, dir: &str) -> Result<()> {
         alpha,
         target_modules: targets,
         seed: 0,
+        dropout: 0.0,
     };
     let json = serde_json::to_string_pretty(&cfg)
         .map_err(|e| Error::Serde(format!("lora config: {e}")))?;

@@ -9,6 +9,7 @@
 - [Export: GGUF and safetensors](export.md)
 - [CUDA Compatibility Guide](cuda-compatibility.md)
 - [GPU Support Matrix](gpu-support-matrix.md)
+- [Compatibility Matrix](compatibility.md)
 - [Model Compatibility Matrix](model-matrix.md)
 - [Training Engine](training.md)
 - [Rust Development Guide](rust-dev-guide.md)

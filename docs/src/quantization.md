@@ -88,3 +88,26 @@ machines and skips honestly elsewhere. Phase 8 added
 double-quantized scales, `sos · code` inline) with the
 `dequant_nf4_dq_f32` wrapper — `tests/gpu/gpu_phase8.rs` covers it the
 same way.
+
+## v1.0.2 — Payload-only QLoRA storage
+
+Phase 7 stored both the packed 4-bit payload and a full-precision
+dequantized copy in each weight `Var`. v1.0.2 removes the resident copy:
+`compact_quantized_base` replaces each quantized weight's data with a
+one-element broadcast zero while keeping its shape/dtype contract, and the
+forward computes through `t4_autograd::linear_4bit` straight from the
+packed payload. The backward dequantizes one weight transiently to form
+the activation gradient; the frozen base never needs a weight gradient.
+
+```rust,ignore
+let report = t4_models::qlora::quantize_base(&mut model, FourBitScheme::Nf4, 64, true)?;
+let n = t4_models::qlora::compact_quantized_base(&mut model)?;
+// ... train adapters ...
+let n = t4_models::qlora::expand_quantized_base(&mut model)?; // before export/merge
+```
+
+`from_pretrained(..., quantization="nf4")` performs both steps. Export and
+merge refuse a payload-only model until `expand_quantized_base` restores
+the dense weights; this is deliberate, so a silent zeros export is
+impossible.
+

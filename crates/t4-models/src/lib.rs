@@ -23,6 +23,7 @@
 //! See `ROADMAP.md` for the phase boundaries.
 
 pub mod block;
+pub mod chat_template;
 pub mod config;
 pub mod demo;
 pub mod export;
@@ -33,9 +34,11 @@ pub mod lora;
 pub mod model;
 pub mod qlora;
 pub mod tokenizer;
+pub mod tokenizer_config;
 pub mod vlm;
 
 pub use block::TransformerBlock;
+pub use chat_template::{ChatMessage, ChatTemplate, TemplateSpecialTokens};
 pub use config::HF_ARCHS;
 pub use export::{
     copy_tokenizer, from_gguf, gguf_name_to_hf, to_gguf, to_safetensors, ExportKind, ExportReport,
@@ -53,10 +56,13 @@ pub use lora::{
 };
 pub use model::{CausalLM, LlamaCausalLM};
 pub use qlora::{
-    enable_qlora, load_qlora_adapter, merge_qlora, save_qlora_adapter, QloraConfig, QloraInjection,
+    compact_quantized_base, enable_qlora, expand_quantized_base, load_qlora_adapter, merge_qlora,
+    quantize_base, save_qlora_adapter, uses_compact_quantized_base, QloraConfig, QloraInjection,
     QuantConfig, QUANT_CONFIG_FILE,
 };
-pub use tokenizer::Tokenizer;
+pub use t4_autograd::linear_4bit;
+pub use tokenizer::{TokenizedChat, Tokenizer, IGNORE_INDEX};
+pub use tokenizer_config::TokenizerConfig;
 pub use vlm::{
     causal_lm_loss_after_prefix, load_image_file, patchify, vlm_config_file, VisionBlock,
     VisionConfig, VisionEncoder, Vlm,
@@ -178,14 +184,14 @@ pub fn supported_architectures() -> Vec<Architecture> {
 /// Validate that a config is internally consistent (used by model
 /// construction, already exercised by tests).
 pub fn validate_config(cfg: &ModelConfig) -> Result<()> {
-    if cfg.num_attention_heads == 0 || cfg.hidden_size % cfg.num_attention_heads != 0 {
+    if cfg.num_attention_heads == 0 || !cfg.hidden_size.is_multiple_of(cfg.num_attention_heads) {
         return Err(Error::InvalidArgument(format!(
             "hidden_size {} not divisible by num_attention_heads {}",
             cfg.hidden_size, cfg.num_attention_heads
         )));
     }
     if let Some(kv) = cfg.num_key_value_heads {
-        if kv == 0 || cfg.num_attention_heads % kv != 0 {
+        if kv == 0 || !cfg.num_attention_heads.is_multiple_of(kv) {
             return Err(Error::InvalidArgument(format!(
                 "num_attention_heads {} not divisible by num_key_value_heads {kv}",
                 cfg.num_attention_heads

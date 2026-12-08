@@ -227,7 +227,7 @@ impl Tensor {
         }
         let seq = self.dims()[rank - 2];
         let d = self.dims()[rank - 1];
-        if d % 2 != 0 {
+        if !d.is_multiple_of(2) {
             return Err(Error::InvalidArgument(format!(
                 "rope_positions: head_dim {d} must be even (rotate-half pairing)"
             )));

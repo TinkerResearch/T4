@@ -74,6 +74,48 @@ where
     Ok(Var::from_parts(data, true, Some(hist)))
 }
 
+/// Like [`checkpoint`], but records the recompute even when `x` itself
+/// does not require grad.
+///
+/// This is the variant adapter training needs: the hidden state entering
+/// the first block comes from a **frozen** embedding, but the LoRA
+/// adapters inside the block are trainable. Plain [`checkpoint`] would
+/// see `!x.requires_grad()` and skip the graph entirely, silently
+/// freezing those adapters; `checkpoint_always` keeps the graph, routes
+/// gradients to every captured trainable Var, and returns no gradient for
+/// `x` (the mathematically correct answer for a frozen input).
+pub fn checkpoint_always<F>(f: F, x: &Var) -> Result<Var>
+where
+    F: Fn(&Var) -> Result<Var> + Clone + 'static,
+{
+    let x_plain = Var::from_tensor(x.data().to_contiguous()?, false);
+    let y_plain = f(&x_plain)?;
+    let data = y_plain.data().clone();
+    let xc = x.clone();
+    let fc = f.clone();
+    let x_needs_grad = x.requires_grad();
+    let hist = crate::var::History {
+        parents: vec![x.clone()],
+        backward: Box::new(move |g| {
+            let x2 = Var::from_tensor(xc.data().to_contiguous()?, true);
+            let y2 = fc(&x2)?;
+            let has_history = y2.inner.history.borrow().is_some();
+            if has_history {
+                y2.backward_seeded(g.clone())?;
+            }
+            if !x_needs_grad {
+                return Ok(vec![None]);
+            }
+            let gx = match x2.grad() {
+                Some(t) => t,
+                None => Tensor::zeros(x2.data().shape().clone(), x2.dtype())?,
+            };
+            Ok(vec![Some(gx)])
+        }),
+    };
+    Ok(Var::from_parts(data, true, Some(hist)))
+}
+
 /// Number of distinct graph nodes (vars carrying backward history)
 /// reachable from `v` — the memory footprint of the *tape*. Leaves do not
 /// count (their data exists regardless of autograd); every counted node

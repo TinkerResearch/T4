@@ -20,6 +20,10 @@ name = "integration_lora"
 path = "integration/lora.rs"
 
 [[test]]
+name = "integration_supervised"
+path = "integration/supervised.rs"
+
+[[test]]
 name = "integration_qlora"
 path = "integration/qlora.rs"
 
@@ -34,6 +38,10 @@ path = "integration/autograd.rs"
 [[test]]
 name = "integration_train_mlp"
 path = "integration/train_mlp.rs"
+
+[[test]]
+name = "cuda_validation"
+path = "gpu/cuda_validation.rs"
 
 [[test]]
 name = "gpu_smoke"

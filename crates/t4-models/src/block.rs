@@ -81,6 +81,14 @@ pub struct TransformerBlock {
     /// payload quantized to INT8 + one shared scale-of-scales. Empty
     /// unless `enable_qlora` ran with double quantization on.
     pub qlora_dq: Vec<(String, t4_quant::DqScales)>,
+    /// v1.0.2 payload-only mode: the base weight Vars hold broadcast zero
+    /// placeholders and the forward computes straight off `qlora`
+    /// payloads (no dense dequantized copy resident). Set by
+    /// `t4_models::qlora::compact_quantized_base`.
+    pub qlora_payload_only: bool,
+    /// v1.0.2 activation checkpointing: recompute each sublayer in
+    /// backward instead of storing its intermediates.
+    pub gradient_checkpointing: bool,
 }
 
 impl TransformerBlock {
@@ -142,6 +150,8 @@ impl TransformerBlock {
             lora: Vec::new(),
             qlora: Vec::new(),
             qlora_dq: Vec::new(),
+            qlora_payload_only: false,
+            gradient_checkpointing: false,
         })
     }
 
@@ -151,10 +161,21 @@ impl TransformerBlock {
     }
 
     /// Forward over activations `x` of shape `[batch, seq, hidden]`.
-    ///
-    /// Returns the same shape; fully differentiable w.r.t. `x` and every
-    /// weight.
     pub fn forward(&self, x: &Var) -> Result<Var> {
+        self.forward_with(x, None, None)
+    }
+
+    /// Forward with an optional additive attention mask (`[B,1,S,S]`,
+    /// `[B,S,S]` or `[S,S]`, `0` = allowed / `-inf` = blocked) and
+    /// optional per-batch position ids (`[B,S]`, integer). These are the
+    /// v1.0.2 supervised-training seams: packed conversations pass a
+    /// block-diagonal mask plus positions that restart at each boundary.
+    pub fn forward_with(
+        &self,
+        x: &Var,
+        mask: Option<&Tensor>,
+        positions: Option<&Tensor>,
+    ) -> Result<Var> {
         let dims = x.dims();
         if x.data().shape().rank() != 3 || dims[2] != self.cfg.hidden_size {
             return Err(Error::ShapeMismatch {
@@ -167,6 +188,55 @@ impl TransformerBlock {
                 context: "TransformerBlock::forward expects [batch, seq, hidden]".into(),
             });
         }
+        let (b, s, _d) = (dims[0], dims[1], dims[2]);
+        if let Some(p) = positions {
+            if p.dims() != vec![b, s] {
+                return Err(Error::ShapeMismatch {
+                    expected: vec![b, s],
+                    actual: p.dims().to_vec(),
+                    context: "TransformerBlock::forward positions must be [batch, seq]".into(),
+                });
+            }
+        }
+        if let Some(m) = mask {
+            if m.shape().rank() < 2 {
+                return Err(Error::InvalidArgument(
+                    "TransformerBlock::forward mask must be rank >= 2".into(),
+                ));
+            }
+        }
+
+        let attn_out = if self.gradient_checkpointing {
+            let blk = self.clone();
+            let mask = mask.cloned();
+            let positions = positions.cloned();
+            t4_autograd::checkpoint_always(
+                move |x| blk.attention_out(x, mask.as_ref(), positions.as_ref()),
+                x,
+            )?
+        } else {
+            self.attention_out(x, mask, positions)?
+        };
+        let h = aops::add(x, &attn_out)?; // residual 1
+
+        let ff = if self.gradient_checkpointing {
+            let blk = self.clone();
+            t4_autograd::checkpoint_always(move |x| blk.ffn_out(x), &h)?
+        } else {
+            self.ffn_out(&h)?
+        };
+        aops::add(&h, &ff) // residual 2
+    }
+
+    /// The attention sublayer's output (pre-residual): RMSNorm → q/k/v →
+    /// RoPE → GQA attention → output projection.
+    fn attention_out(
+        &self,
+        x: &Var,
+        mask: Option<&Tensor>,
+        positions: Option<&Tensor>,
+    ) -> Result<Var> {
+        let dims = x.dims();
         let (b, s, d) = (dims[0], dims[1], dims[2]);
         let flat_n = b * s;
         let (heads, kv, hd) = (
@@ -177,20 +247,20 @@ impl TransformerBlock {
         let eps = self.cfg.rms_norm_eps;
         let theta = self.rope_theta();
 
-        // ---------- attention sublayer ----------
         let xn = ann::rms_norm(x, &self.attn_norm, eps)?;
         let xn_flat = aops::reshape(&xn, vec![flat_n, d])?;
-
-        // The Llama-family linear: x @ W^T (+ bias) (+ LoRA delta). The
-        // adapter lookup is free when none is injected.
         let proj = |w: &Var, b: &Option<Var>, target: &str| -> Result<Var> {
-            crate::lora::llama_linear(&xn_flat, w, b.as_ref(), self.lora_of(target))
+            let q = if self.qlora_payload_only {
+                self.quantized_of(target)
+            } else {
+                None
+            };
+            crate::lora::llama_linear(&xn_flat, w, b.as_ref(), self.lora_of(target), q)
         };
-        let q_proj = proj(&self.wq, &self.q_bias, "self_attn.q_proj")?; // [B*S, H*Dh]
-        let k_proj = proj(&self.wk, &self.k_bias, "self_attn.k_proj")?; // [B*S, KV*Dh]
+        let q_proj = proj(&self.wq, &self.q_bias, "self_attn.q_proj")?;
+        let k_proj = proj(&self.wk, &self.k_bias, "self_attn.k_proj")?;
         let v_proj = proj(&self.wv, &self.v_bias, "self_attn.v_proj")?;
 
-        // [B, S, H, Dh] -> [B, H, S, Dh] for attention.
         let q = aops::permute(
             &aops::reshape(&q_proj, vec![b, s, heads, hd])?,
             vec![0, 2, 1, 3],
@@ -204,40 +274,64 @@ impl TransformerBlock {
             vec![0, 2, 1, 3],
         )?;
 
-        let qr = ann::rope(&q, theta)?;
-        let kr = ann::rope(&k, theta)?;
-        let attn = ann::attention(&qr, &kr, &v, true)?; // [B, H, S, Dh]
+        let qr = ann::rope_with_positions(&q, theta, positions)?;
+        let kr = ann::rope_with_positions(&k, theta, positions)?;
+        let attn = ann::attention_with_mask(&qr, &kr, &v, mask, true)?;
 
-        // Back to [B, S, H*Dh] and project.
         let attn_seq = aops::permute(
             &aops::reshape(&attn, vec![b, heads, s, hd])?,
             vec![0, 2, 1, 3],
         )?;
         let attn_flat = aops::reshape(&attn_seq, vec![flat_n, heads * hd])?;
+        let q = if self.qlora_payload_only {
+            self.quantized_of("self_attn.o_proj")
+        } else {
+            None
+        };
         let attn_out = crate::lora::llama_linear(
             &attn_flat,
             &self.wo,
             None,
             self.lora_of("self_attn.o_proj"),
+            q,
         )?;
-        let attn_out = aops::reshape(&attn_out, vec![b, s, d])?;
-        let h = aops::add(x, &attn_out)?; // residual 1
+        aops::reshape(&attn_out, vec![b, s, d])
+    }
 
-        // ---------- SwiGLU feed-forward sublayer ----------
-        let hn = ann::rms_norm(&h, &self.ffn_norm, eps)?;
-        let hn_flat = aops::reshape(&hn, vec![flat_n, d])?;
+    /// The feed-forward sublayer's output (pre-residual): RMSNorm →
+    /// gate/up → SwiGLU → down projection.
+    fn ffn_out(&self, h: &Var) -> Result<Var> {
+        let dims = h.dims();
+        let (b, s, d) = (dims[0], dims[1], dims[2]);
+        let flat_n = b * s;
         let inter = self.cfg.intermediate_size;
+        let hn = ann::rms_norm(h, &self.ffn_norm, self.cfg.rms_norm_eps)?;
+        let hn_flat = aops::reshape(&hn, vec![flat_n, d])?;
+        let q = |target: &str| {
+            if self.qlora_payload_only {
+                self.quantized_of(target)
+            } else {
+                None
+            }
+        };
         let gate = aops::reshape(
             &crate::lora::llama_linear(
                 &hn_flat,
                 &self.w_gate,
                 None,
                 self.lora_of("mlp.gate_proj"),
+                q("mlp.gate_proj"),
             )?,
             vec![b, s, inter],
         )?;
         let up = aops::reshape(
-            &crate::lora::llama_linear(&hn_flat, &self.w_up, None, self.lora_of("mlp.up_proj"))?,
+            &crate::lora::llama_linear(
+                &hn_flat,
+                &self.w_up,
+                None,
+                self.lora_of("mlp.up_proj"),
+                q("mlp.up_proj"),
+            )?,
             vec![b, s, inter],
         )?;
         let act = ann::swiglu(&gate, &up)?;
@@ -247,9 +341,9 @@ impl TransformerBlock {
             &self.w_down,
             None,
             self.lora_of("mlp.down_proj"),
+            q("mlp.down_proj"),
         )?;
-        let ff = aops::reshape(&ff, vec![b, s, d])?;
-        aops::add(&h, &ff) // residual 2
+        aops::reshape(&ff, vec![b, s, d])
     }
 
     /// Name → var pairs in HF-style naming (the serialization surface: LoRA

@@ -12,6 +12,9 @@ publish = false
 name = "t4"
 path = "src/main.rs"
 
+[features]
+cuda-kernels = []
+
 [dependencies]
 t4-core = { workspace = true }
 t4-tensor = { workspace = true }

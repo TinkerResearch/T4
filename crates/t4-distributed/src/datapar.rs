@@ -55,7 +55,7 @@ pub fn shard_batches(batches: &[Tensor], world: usize, rank: usize) -> Result<Ve
         // "no batches" guard fires earlier.
         return Ok(Vec::new());
     }
-    if batches.len() % world != 0 {
+    if !batches.len().is_multiple_of(world) {
         return Err(Error::InvalidArgument(format!(
             "shard_batches: {} batches do not divide evenly over world {world} — the \
              gradient average assumes equal per-rank shards (use the data engine's \

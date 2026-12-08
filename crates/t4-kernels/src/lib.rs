@@ -234,6 +234,9 @@ mod ffi {
                 0,
             );
         }
+        // Launch validation: bind the context through the first buffer
+        // and synchronize so asynchronous launch errors surface here.
+        t4_cuda::synchronize_current()?;
         Ok(())
     }
 
@@ -252,6 +255,9 @@ mod ffi {
                 0,
             );
         }
+        // Launch validation: bind the context through the first buffer
+        // and synchronize so asynchronous launch errors surface here.
+        t4_cuda::synchronize_current()?;
         Ok(())
     }
 
@@ -285,6 +291,9 @@ mod ffi {
                 0,
             );
         }
+        // Launch validation: bind the context through the first buffer
+        // and synchronize so asynchronous launch errors surface here.
+        t4_cuda::synchronize_current()?;
         Ok(())
     }
 
@@ -322,6 +331,9 @@ mod ffi {
                 0,
             );
         }
+        // Launch validation: bind the context through the first buffer
+        // and synchronize so asynchronous launch errors surface here.
+        t4_cuda::synchronize_current()?;
         Ok(())
     }
 
@@ -342,6 +354,9 @@ mod ffi {
                 0,
             );
         }
+        // Launch validation: bind the context through the first buffer
+        // and synchronize so asynchronous launch errors surface here.
+        t4_cuda::synchronize_current()?;
         Ok(())
     }
 
@@ -370,6 +385,9 @@ mod ffi {
                 0,
             );
         }
+        // Launch validation: bind the context through the first buffer
+        // and synchronize so asynchronous launch errors surface here.
+        t4_cuda::synchronize_current()?;
         Ok(())
     }
 
@@ -402,6 +420,9 @@ mod ffi {
                 0,
             );
         }
+        // Launch validation: bind the context through the first buffer
+        // and synchronize so asynchronous launch errors surface here.
+        t4_cuda::synchronize_current()?;
         Ok(())
     }
 
@@ -435,6 +456,9 @@ mod ffi {
                 0,
             );
         }
+        // Launch validation: bind the context through the first buffer
+        // and synchronize so asynchronous launch errors surface here.
+        t4_cuda::synchronize_current()?;
         Ok(())
     }
 
@@ -477,6 +501,9 @@ mod ffi {
                 0,
             );
         }
+        // Launch validation: bind the context through the first buffer
+        // and synchronize so asynchronous launch errors surface here.
+        t4_cuda::synchronize_current()?;
         Ok(())
     }
 
@@ -540,6 +567,9 @@ mod ffi {
                 0,
             );
         }
+        // Launch validation: bind the context through the first buffer
+        // and synchronize so asynchronous launch errors surface here.
+        t4_cuda::synchronize_current()?;
         Ok(())
     }
 
@@ -594,6 +624,9 @@ mod ffi {
                 0,
             );
         }
+        // Launch validation: bind the context through the first buffer
+        // and synchronize so asynchronous launch errors surface here.
+        t4_cuda::synchronize_current()?;
         Ok(())
     }
 
@@ -637,6 +670,9 @@ mod ffi {
                 0,
             );
         }
+        // Launch validation: bind the context through the first buffer
+        // and synchronize so asynchronous launch errors surface here.
+        t4_cuda::synchronize_current()?;
         Ok(())
     }
 }

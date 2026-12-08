@@ -13,7 +13,7 @@
 //! ([`swiglu_fused`], [`rmsnorm_residual`], [`lora_linear_fused`]) carry
 //! hand-derived backwards checked to the same standard.
 
-use t4_core::{Error, Result, Shape};
+use t4_core::{DType, Error, Result, Shape};
 use t4_tensor::nn as tnn;
 use t4_tensor::Tensor;
 
@@ -311,6 +311,23 @@ pub fn rope(x: &Var, theta: f64) -> Result<Var> {
 /// Layouts match the CPU reference `t4_tensor::nn::attention`:
 /// `q [B, Hq, S, Dh]`, `k`/`v [B, Hkv, S, Dh]` → `[B, Hq, S, Dh]`.
 pub fn attention(q: &Var, k: &Var, v: &Var, causal: bool) -> Result<Var> {
+    attention_with_mask(q, k, v, None, causal)
+}
+
+/// Scaled dot-product attention with an optional **additive** mask.
+///
+/// `mask` is a constant f32 tensor added to the scores before softmax:
+/// `0` where attention is allowed, `-inf` where it is not. Accepted
+/// shapes are `[B, S, S]`, `[B, 1, S, S]` or `[B, Hq, S, S]` (broadcast
+/// over query heads). This is how padding and packed-conversation
+/// boundaries are enforced in v1.0.2; the mask carries no gradient.
+pub fn attention_with_mask(
+    q: &Var,
+    k: &Var,
+    v: &Var,
+    mask: Option<&Tensor>,
+    causal: bool,
+) -> Result<Var> {
     use crate::ops::{add, batched_matmul, mul_scalar, reshape, softmax, transpose};
 
     for (t, name) in [(&q.data(), "q"), (&k.data(), "k"), (&v.data(), "v")] {
@@ -342,7 +359,6 @@ pub fn attention(q: &Var, k: &Var, v: &Var, causal: bool) -> Result<Var> {
     }
     let group = hq / hk;
 
-    // GQA expansion of k and v to query-head count.
     let kx = if group == 1 {
         k.clone()
     } else {
@@ -354,21 +370,159 @@ pub fn attention(q: &Var, k: &Var, v: &Var, causal: bool) -> Result<Var> {
         tile_axis(v, 1, group)?
     };
 
-    // Fold batch*heads into the batched-matmul batch dim.
     let q2 = reshape(q, vec![b * hq, s, dh])?;
     let k2 = reshape(&kx, vec![b * hq, s, dh])?;
     let v2 = reshape(&vx, vec![b * hq, s, dh])?;
 
-    let kt = transpose(&k2, 1, 2)?; // [B*H, Dh, S]
-    let mut scores = batched_matmul(&q2, &kt)?; // [B*H, S, S]
+    let kt = transpose(&k2, 1, 2)?;
+    let mut scores = batched_matmul(&q2, &kt)?;
     scores = mul_scalar(&scores, 1.0 / (dh as f64).sqrt())?;
     if causal {
         let mask = Var::from_tensor(tnn::causal_additive_mask(s, s, q.dtype())?, false);
-        scores = add(&scores, &mask)?; // [B*H,S,S] + [S,S] broadcasts
+        scores = add(&scores, &mask)?;
+    }
+    if let Some(mask) = mask {
+        let expanded = expand_attention_mask(mask, b, hq, s)?;
+        let expanded = if expanded.dtype() == q.dtype() {
+            expanded
+        } else {
+            expanded.to_dtype(q.dtype())?
+        };
+        let m = Var::from_tensor(expanded, false);
+        scores = add(&scores, &m)?;
     }
     let attn = softmax(&scores)?;
-    let out = batched_matmul(&attn, &v2)?; // [B*H, S, Dh]
+    let out = batched_matmul(&attn, &v2)?;
     reshape(&out, vec![b, hq, s, dh])
+}
+
+/// Expand an additive attention mask to `[B*Hq, S, S]` for the folded
+/// batched-matmul layout.
+fn expand_attention_mask(mask: &Tensor, b: usize, hq: usize, s: usize) -> Result<Tensor> {
+    let dims = mask.dims();
+    let vals = mask.to_f64s();
+    let mut out = vec![0.0f64; b * hq * s * s];
+    let read = |bi: usize, hi: usize, qi: usize, ki: usize| -> Result<f64> {
+        let idx = match dims.len() {
+            2 => {
+                if dims != [s, s] {
+                    return Err(Error::InvalidArgument(format!(
+                        "attention mask rank 2 must be [seq, seq], got {dims:?}"
+                    )));
+                }
+                qi * s + ki
+            }
+            3 => {
+                if dims[0] != b || dims[1] != s || dims[2] != s {
+                    return Err(Error::InvalidArgument(format!(
+                        "attention mask rank 3 must be [batch, seq, seq], got {dims:?}"
+                    )));
+                }
+                (bi * s + qi) * s + ki
+            }
+            4 => {
+                if dims[0] != b || dims[2] != s || dims[3] != s || (dims[1] != 1 && dims[1] != hq) {
+                    return Err(Error::InvalidArgument(format!(
+                        "attention mask rank 4 must be [batch, 1|heads, seq, seq], got {dims:?}"
+                    )));
+                }
+                let m = if dims[1] == 1 { 0 } else { hi };
+                ((bi * dims[1] + m) * s + qi) * s + ki
+            }
+            _ => {
+                return Err(Error::InvalidArgument(format!(
+                    "attention mask must be rank 2, 3 or 4, got {dims:?}"
+                )))
+            }
+        };
+        Ok(vals[idx])
+    };
+    for bi in 0..b {
+        for hi in 0..hq {
+            for qi in 0..s {
+                for ki in 0..s {
+                    out[((bi * hq + hi) * s + qi) * s + ki] = read(bi, hi, qi, ki)?;
+                }
+            }
+        }
+    }
+    Tensor::from_f64s(out, Shape::new(vec![b * hq, s, s])?, DType::F32)
+}
+
+/// Rotary position embedding with **per-batch** position ids.
+///
+/// `positions` is an integer `[batch, seq]` tensor (e.g. `0..len` for each
+/// packed conversation, restarting at every boundary). `None` keeps the
+/// classic `0..seq` behaviour of [`rope`].
+pub fn rope_with_positions(x: &Var, theta: f64, positions: Option<&Tensor>) -> Result<Var> {
+    let Some(pos) = positions else {
+        return rope(x, theta);
+    };
+    if pos.shape().rank() != 2 {
+        return Err(Error::InvalidArgument(format!(
+            "rope_with_positions: positions must be [batch, seq], got {:?}",
+            pos.dims()
+        )));
+    }
+    if !pos.dtype().is_integer() {
+        return Err(Error::InvalidArgument(
+            "rope_with_positions: positions must be an integer tensor".into(),
+        ));
+    }
+    let dims = x.dims();
+    if dims.len() != 4 {
+        return Err(Error::InvalidArgument(format!(
+            "rope_with_positions: input must be [batch, heads, seq, head_dim], got {dims:?}"
+        )));
+    }
+    let (b, _h, s, _d) = (dims[0], dims[1], dims[2], dims[3]);
+    if pos.dims() != [b, s] {
+        return Err(Error::ShapeMismatch {
+            expected: vec![b, s],
+            actual: pos.dims().to_vec(),
+            context: "rope_with_positions: positions must match [batch, seq]".into(),
+        });
+    }
+    let positions = pos.clone();
+    let x = x.clone();
+    let pos_vals = positions.to_f64s();
+    let pos_i64: Vec<i64> = pos_vals.iter().map(|v| *v as i64).collect();
+    fn rope_batched(
+        data: &Tensor,
+        pos_i64: &[i64],
+        b: usize,
+        s: usize,
+        theta: f64,
+        sign: i64,
+    ) -> Result<Tensor> {
+        let mut rows: Vec<Tensor> = Vec::with_capacity(b);
+        for bi in 0..b {
+            let slice = data.slice(0, bi, bi + 1)?;
+            let p: Vec<i64> = pos_i64[bi * s..(bi + 1) * s]
+                .iter()
+                .map(|v| sign * v)
+                .collect();
+            rows.push(slice.rope_positions(&p, theta)?);
+        }
+        if rows.len() == 1 {
+            Ok(rows.pop().unwrap())
+        } else {
+            let refs: Vec<&Tensor> = rows.iter().collect();
+            t4_tensor::ops::concat(&refs, 0)
+        }
+    }
+    let pos_fwd = pos_i64.clone();
+    let pos_bwd = pos_i64;
+    with_grad(
+        || rope_batched(&x.data(), &pos_fwd, b, s, theta, 1),
+        x.requires_grad(),
+        |_| History {
+            parents: vec![x.clone()],
+            backward: Box::new(move |g| {
+                Ok(vec![Some(rope_batched(g, &pos_bwd, b, s, theta, -1)?)])
+            }),
+        },
+    )
 }
 
 /// Flash-Attention style attention (Phase 8): the fused CPU flash kernel
@@ -807,6 +961,165 @@ pub fn causal_lm_loss(logits: &Var, labels: &Tensor) -> Result<Var> {
     let shifted_logits = crate::ops::narrow(logits, 1, 0, s - 1)?;
     let shifted_labels = labels.slice(1, 1, s)?;
     cross_entropy_last(&shifted_logits, &shifted_labels)
+}
+
+/// Mean cross-entropy over the last dimension with an **ignore index**.
+///
+/// Targets equal to `ignore_index` (the reference `-100`) contribute
+/// neither to the value nor to the gradient; the mean is over the kept
+/// positions only. This is the objective assistant-only fine-tuning needs:
+/// prompt tokens are labelled `-100` and the loss is computed over the
+/// response tokens alone.
+pub fn cross_entropy_last_masked(logits: &Var, targets: &Tensor, ignore_index: i64) -> Result<Var> {
+    if !logits.dtype().is_float() {
+        return Err(Error::UnsupportedDtype {
+            dtype: logits.dtype(),
+            context: "cross_entropy_last_masked: logits must be a float dtype".into(),
+        });
+    }
+    if !targets.dtype().is_integer() {
+        return Err(Error::InvalidArgument(format!(
+            "cross_entropy_last_masked: targets must be an integer tensor, got {}",
+            targets.dtype()
+        )));
+    }
+    let ldim = logits.dims();
+    if ldim.len() < 2 {
+        return Err(Error::ShapeMismatch {
+            expected: vec![1, 1],
+            actual: ldim,
+            context: "cross_entropy_last_masked: logits must be rank >= 2 [..., vocab]".into(),
+        });
+    }
+    let lead: Vec<usize> = ldim[..ldim.len() - 1].to_vec();
+    if targets.dims() != lead {
+        return Err(Error::ShapeMismatch {
+            expected: lead,
+            actual: targets.dims().to_vec(),
+            context: "cross_entropy_last_masked: targets must match logits' leading shape".into(),
+        });
+    }
+    let vocab = *ldim.last().unwrap();
+    let rows = lead.iter().product::<usize>();
+    if rows == 0 || vocab == 0 {
+        return Err(Error::InvalidArgument(
+            "cross_entropy_last_masked: empty logits".into(),
+        ));
+    }
+    let lvals = logits.data().to_contiguous()?.to_f64s();
+    let tvals = targets.to_contiguous()?.to_f64s();
+    let mut kept = 0usize;
+    let mut total = 0.0f64;
+    for i in 0..rows {
+        let ti = tvals[i] as i64;
+        if ti == ignore_index {
+            continue;
+        }
+        if ti < 0 || ti >= vocab as i64 {
+            return Err(Error::InvalidArgument(format!(
+                "cross_entropy_last_masked: target {ti} out of range for vocab {vocab}                  (or use the ignore index {ignore_index})"
+            )));
+        }
+        let row = &lvals[i * vocab..(i + 1) * vocab];
+        let m = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let mut z = 0.0f64;
+        for &x in row.iter() {
+            z += (x - m).exp();
+        }
+        total += m + z.ln() - row[ti as usize];
+        kept += 1;
+    }
+    if kept == 0 {
+        return Err(Error::InvalidArgument(
+            "cross_entropy_last_masked: every target is the ignore index — the batch has no              training positions (check the label masking)"
+                .into(),
+        ));
+    }
+    let data = Tensor::from_f64s(
+        vec![total / kept as f64],
+        Shape::new(vec![1])?,
+        logits.dtype(),
+    )?;
+    if !logits.requires_grad() {
+        return Ok(Var::from_tensor(data, false));
+    }
+    let logits_var = logits.clone();
+    let targets = targets.clone();
+    let n = kept;
+    let hist = History {
+        parents: vec![logits_var.clone()],
+        backward: Box::new(move |g| {
+            let scale = if g.is_scalar() {
+                g.item_f64()?
+            } else if g.numel() == 1 {
+                g.to_f64s()[0]
+            } else {
+                return Err(Error::InvalidArgument(format!(
+                    "cross_entropy_last_masked backward: expected a scalar seed, got {:?}",
+                    g.dims()
+                )));
+            } / n as f64;
+            let lvals = logits_var.data().to_contiguous()?.to_f64s();
+            let tvals = targets.to_contiguous()?.to_f64s();
+            let mut out = vec![0.0f64; rows * vocab];
+            for i in 0..rows {
+                let ti = tvals[i] as i64;
+                if ti == ignore_index {
+                    continue;
+                }
+                let row = &lvals[i * vocab..(i + 1) * vocab];
+                let m = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let mut z = 0.0f64;
+                for &x in row.iter() {
+                    z += (x - m).exp();
+                }
+                let inv_z = 1.0 / z;
+                let base = i * vocab;
+                for (v, &x) in row.iter().enumerate() {
+                    out[base + v] = (x - m).exp() * inv_z * scale;
+                }
+                out[base + ti as usize] -= scale;
+            }
+            let d = Tensor::from_f64s(out, Shape::new(vec![rows, vocab])?, logits_var.dtype())?;
+            let d = if ldim.len() == 2 {
+                d
+            } else {
+                d.reshape(ldim.clone())?
+            };
+            Ok(vec![Some(d)])
+        }),
+    };
+    Ok(make_var(data, Some(hist)))
+}
+
+/// Causal-LM loss with an ignore index: `logits[:, :-1]` against
+/// `labels[:, 1:]`, positions labelled `ignore_index` dropped. The
+/// assistant-only objective is exactly this with `-100` prompts.
+pub fn causal_lm_loss_masked(logits: &Var, labels: &Tensor, ignore_index: i64) -> Result<Var> {
+    let ld = logits.dims();
+    if ld.len() != 3 {
+        return Err(Error::ShapeMismatch {
+            expected: vec![1, 1, 1],
+            actual: ld,
+            context: "causal_lm_loss_masked: logits must be [batch, seq, vocab]".into(),
+        });
+    }
+    if labels.dims().len() != 2 || labels.dims()[0] != ld[0] || labels.dims()[1] != ld[1] {
+        return Err(Error::ShapeMismatch {
+            expected: vec![ld[0], ld[1]],
+            actual: labels.dims().to_vec(),
+            context: "causal_lm_loss_masked: labels must be [batch, seq]".into(),
+        });
+    }
+    let s = ld[1];
+    if s < 2 {
+        return Err(Error::InvalidArgument(format!(
+            "causal_lm_loss_masked: seq {s} has no next-token pair (needs >= 2)"
+        )));
+    }
+    let shifted_logits = crate::ops::narrow(logits, 1, 0, s - 1)?;
+    let shifted_labels = labels.slice(1, 1, s)?;
+    cross_entropy_last_masked(&shifted_logits, &shifted_labels, ignore_index)
 }
 
 /// Gather the log-probabilities of chosen classes (Phase 10 — the

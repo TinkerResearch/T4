@@ -493,6 +493,7 @@ fn run_worker(ctx: &WorkerCtx) -> Result<()> {
                 alpha: 4.0,
                 target_modules: Vec::new(), // all seven projections
                 seed: 7,
+                dropout: 0.0,
             };
             enable_lora(&mut model, &cfg)?;
             let tok = Tokenizer::from_file(&format!("{work}/tokenizer.json"))?;
@@ -535,8 +536,10 @@ fn f64s_to_le(v: &[f64]) -> Vec<u8> {
 }
 
 fn le_to_f64s(b: &[u8]) -> Vec<f64> {
-    b.chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+    b.as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_le_bytes(*c))
         .collect()
 }
 
@@ -641,6 +644,7 @@ fn ddp_lora_training_adapters_only() {
             alpha: 4.0,
             target_modules: Vec::new(),
             seed: 7,
+            dropout: 0.0,
         },
     )
     .unwrap();

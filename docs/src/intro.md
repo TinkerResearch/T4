@@ -11,7 +11,7 @@ which are the source of truth for what works.
 Build the book: `cargo install mdbook && mdbook serve docs/` (or
 `mdbook build docs/`).
 
-Current milestone: **v1.0.1** — the full training engine (tensor,
+Current milestone: **v1.0.2** — the full training engine (tensor,
 autograd, CUDA, LoRA/QLoRA, export, RL, VLM), the Python bindings, the
 `t4` CLI, and **T4 Studio**, a native desktop app for Windows, macOS and
 Linux.

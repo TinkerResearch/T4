@@ -113,3 +113,40 @@ cargo run -p t4-examples --bin finetune   # dataset → train → crash → resu
 * Datasets are local JSONL files; remote fetch is Phase 11.
 * The Python `t4.Trainer` class remains the visible API stub (Phase 11
   wrapper work) — the Rust engine above is the validated path.
+
+## v1.0.2 — Conversational supervised fine-tuning
+
+The supervised path replaces "every token is a target" with per-position
+labels. A batch carries:
+
+```text
+input_ids      [B, S]   token ids
+labels         [B, S]   next-token target, or -100 to ignore
+attention_mask [B, S]   1 = real token, 0 = padding
+position_ids   [B, S]   positions restarting at each packed boundary
+segment_ids    [B, S]   which packed conversation a position belongs to
+```
+
+With `assistant_only_loss = true`, `t4_data::tokenize_conversations`
+renders each conversation through the checkpoint's chat template and labels
+every non-assistant token `-100`. Padding is always `-100`; the trainer
+computes the mean cross-entropy over kept positions only. The additive
+mask built from `attention_mask` and `segment_ids` is block-diagonal and
+causal, so one packed conversation never attends to another.
+
+```rust,ignore
+let samples = t4_data::tokenize_conversations(&convs, &tokenizer, 2048, true, true)?;
+let batches = t4_data::make_supervised_batches(&samples, 1, 42, pad_id)?;
+let batches: Vec<TrainingBatch> = batches.iter().map(TrainingBatch::from_supervised).collect();
+let run = Trainer::new(cfg).train_supervised(&mut model, &batches, Some("./out"))?;
+```
+
+Gradient checkpointing (`gradient_checkpointing = true`) recomputes each
+block sublayer in backward. `checkpoint_always` keeps LoRA adapters
+trainable even when the block input is a frozen embedding. LoRA dropout
+uses a deterministic per-micro-batch seed, so a checkpointed recompute and
+a resumed run see the same mask.
+
+Metrics: `TrainingRun::metrics` reports tokens processed, tokens/s,
+steps/s, elapsed time, gradient norm, eval losses and process peak RSS.
+

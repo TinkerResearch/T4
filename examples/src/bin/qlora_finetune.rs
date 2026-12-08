@@ -102,6 +102,7 @@ fn qlora_config() -> QloraConfig {
             alpha: 4.0,
             target_modules: Vec::new(), // all linear projections
             seed: 7,
+            dropout: 0.0,
         },
     }
 }

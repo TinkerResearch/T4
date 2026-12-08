@@ -13,6 +13,34 @@ use t4_tensor::Tensor;
 use crate::grad::unbroadcast;
 use crate::var::{History, Var};
 
+thread_local! {
+    static DROPOUT_SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DROPOUT_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Set the seed used by the next [`dropout`] calls. The trainer sets this
+/// once per micro-batch so a checkpointed recompute in backward sees the
+/// same mask (and a resumed run reproduces it exactly).
+pub fn set_dropout_seed(seed: u64) {
+    DROPOUT_SEED.with(|s| s.set(seed));
+}
+
+/// The current dropout seed.
+pub fn dropout_seed() -> u64 {
+    DROPOUT_SEED.with(|s| s.get())
+}
+
+/// Enable/disable dropout globally (training forward only; merge/export
+/// and evaluation run with it off).
+pub fn set_dropout_active(active: bool) {
+    DROPOUT_ACTIVE.with(|a| a.set(active));
+}
+
+/// Whether dropout is currently active.
+pub fn dropout_active() -> bool {
+    DROPOUT_ACTIVE.with(|a| a.get())
+}
+
 /// Build an op-result var with the given (optional) history.
 fn make_var(data: Tensor, history: Option<History>) -> Var {
     Var::from_parts(data, history.is_some(), history)
@@ -72,6 +100,60 @@ pub fn sub(a: &Var, b: &Var) -> Result<Var> {
             }),
         },
     )
+}
+
+/// Inverted dropout: keep each element with probability `1 - p` and
+/// scale kept elements by `1/(1-p)`, so the expected value is unchanged.
+///
+/// Deterministic per `(seed, element index)` with a splitmix64 generator
+/// (no `rand` dependency). The mask is stored in the backward closure;
+/// `dx = g * mask / (1-p)`.
+pub fn dropout(x: &Var, p: f64, seed: u64) -> Result<Var> {
+    if !(0.0..1.0).contains(&p) {
+        return Err(Error::InvalidArgument(format!(
+            "dropout: p must be in [0, 1), got {p}"
+        )));
+    }
+    if p == 0.0 {
+        return Ok(x.clone());
+    }
+    let x = x.clone();
+    let mut state = if seed == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        seed
+    };
+    let vals = x.data().to_f64s();
+    let mut mask = Vec::with_capacity(vals.len());
+    let mut out = Vec::with_capacity(vals.len());
+    let inv = 1.0 / (1.0 - p);
+    for &v in &vals {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let keep = (z >> 11) as f64 / (1u64 << 53) as f64 >= p;
+        let m = if keep { inv } else { 0.0 };
+        mask.push(m);
+        out.push(v * m);
+    }
+    let shape = x.data().shape().clone();
+    let dtype = x.dtype();
+    let data = Tensor::from_f64s(out, shape, dtype)?;
+    if !x.requires_grad() {
+        return Ok(Var::from_tensor(data, false));
+    }
+    let hist = History {
+        parents: vec![x.clone()],
+        backward: Box::new(move |g| {
+            let gv = g.to_f64s();
+            let d: Vec<f64> = gv.iter().zip(mask.iter()).map(|(a, b)| a * b).collect();
+            let shape = g.shape().clone();
+            Ok(vec![Some(Tensor::from_f64s(d, shape, g.dtype())?)])
+        }),
+    };
+    Ok(make_var(data, Some(hist)))
 }
 
 /// `a * b` with broadcasting.

@@ -6,7 +6,12 @@ use crate::flags::Flags;
 
 pub fn run(args: &[String]) -> Result<()> {
     let flags = Flags::parse(args, &["f16"]).map_err(Error::InvalidArgument)?;
-    let model_dir = flags.req("model").map_err(Error::InvalidArgument)?;
+    let model_dir = flags
+        .get("model")
+        .or_else(|| flags.get("input"))
+        .ok_or_else(|| {
+            Error::InvalidArgument("missing required flag --model (or --input)".into())
+        })?;
     let out = flags.req("out").map_err(Error::InvalidArgument)?;
     let format = flags.get("format").unwrap_or("gguf");
     let name = flags.get("name").unwrap_or("t4-model");
@@ -52,7 +57,7 @@ pub fn run(args: &[String]) -> Result<()> {
             );
             Ok(())
         }
-        "safetensors" => {
+        "safetensors" | "hf" => {
             let r = t4_models::export::to_safetensors(&model, out)?;
             let tok = t4_models::export::copy_tokenizer(model_dir, out)?;
             println!(
@@ -66,7 +71,7 @@ pub fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         other => Err(Error::InvalidArgument(format!(
-            "unknown --format '{other}' (gguf | safetensors)"
+            "unknown --format '{other}' (gguf | safetensors | hf)"
         ))),
     }
 }

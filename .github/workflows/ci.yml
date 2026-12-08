@@ -72,5 +72,19 @@ jobs:
       - run: cargo build -p t4-bench --release
       - run: ./target/release/t4-bench | head -5
 
-  # GPU jobs are added with Phase 8 (self-hosted/colab-provisioned runners
-  # with NVIDIA hardware); CPU jobs above stay the merge gate until then.
+  gpu-validation:
+    # Phase 14: real hardware validation. Manual dispatch on a runner with
+    # an NVIDIA GPU and the CUDA toolkit; never part of the CPU merge gate.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, nvidia, cuda]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Device report
+        run: nvidia-smi
+      - name: Build CUDA kernels
+        run: cargo build -p t4-kernels --features cuda-kernels
+      - name: Run the hardware-gated validation suite
+        run: |
+          cargo test -p t4-testsuite --test cuda_validation \
+            --features t4-kernels/cuda-kernels -- --ignored --nocapture

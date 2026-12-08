@@ -135,6 +135,15 @@ fn build_fixture(dir: &Path) -> Result<()> {
         ),
     )
     .map_err(|e| t4_core::Error::Io(format!("{e}")))?;
+    let chat_template = "{% for message in messages %}{% if message['role'] == 'user' %}User: \
+                         {% elif message['role'] == 'assistant' %}Assistant: {% else %}System: \
+                         {% endif %}{{ message['content'] + ' ' }}{% endfor %}";
+    let tok_cfg = serde_json::json!({ "chat_template": chat_template });
+    std::fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::to_string_pretty(&tok_cfg).unwrap(),
+    )
+    .map_err(|e| t4_core::Error::Io(format!("{e}")))?;
 
     let texts = ["low lo w", "lo w", "low w", "lo lo w", "w lo w"];
     let mut body = String::new();
@@ -144,6 +153,20 @@ fn build_fixture(dir: &Path) -> Result<()> {
         }
     }
     std::fs::write(dir.join("dataset.jsonl"), body)
+        .map_err(|e| t4_core::Error::Io(format!("{e}")))?;
+    let mut convs = String::new();
+    for (u, a) in [
+        ("low lo w", "lo w"),
+        ("lo w", "low"),
+        ("w lo w", "low lo"),
+        ("low", "w lo"),
+    ] {
+        convs.push_str(&format!(
+            "{{\"messages\":[{{\"role\":\"user\",\"content\":\"{u}\"}},\
+             {{\"role\":\"assistant\",\"content\":\"{a}\"}}]}}\n"
+        ));
+    }
+    std::fs::write(dir.join("conversations.jsonl"), convs)
         .map_err(|e| t4_core::Error::Io(format!("{e}")))?;
     Ok(())
 }
@@ -167,23 +190,36 @@ fn python_model_api_over_the_built_extension() -> Result<()> {
     let _ = std::fs::remove_dir_all(&fixture);
     build_fixture(&fixture)?;
 
-    let out = Command::new("python3")
-        .arg(script.to_str().unwrap())
-        .arg(fixture.to_str().unwrap())
-        .current_dir(&root)
-        .env("PYTHONPATH", root.join("python"))
-        .output()
-        .map_err(|e| t4_core::Error::Io(format!("spawn python3: {e}")))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    print!("{stdout}");
-    if !out.status.success() {
-        panic!(
-            "python_model_api.py failed ({}):\n{stdout}\n{stderr}",
-            out.status
+    for (script, marker) in [
+        (&script, "ALL PYTHON MODEL-API TESTS PASSED"),
+        (
+            &root.join("tests").join("python_v102.py"),
+            "ALL PYTHON v1.0.2 WORKFLOW TESTS PASSED",
+        ),
+    ] {
+        let out = Command::new("python3")
+            .arg(script.to_str().unwrap())
+            .arg(fixture.to_str().unwrap())
+            .current_dir(&root)
+            .env("PYTHONPATH", root.join("python"))
+            .output()
+            .map_err(|e| t4_core::Error::Io(format!("spawn python3: {e}")))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        print!("{stdout}");
+        if !out.status.success() {
+            panic!(
+                "{} failed ({}):\n{stdout}\n{stderr}",
+                script.display(),
+                out.status
+            );
+        }
+        assert!(
+            stdout.contains(marker),
+            "missing success marker in {}",
+            script.display()
         );
     }
-    assert!(stdout.contains("ALL PYTHON MODEL-API TESTS PASSED"));
     let _ = std::fs::remove_dir_all(&fixture);
     Ok(())
 }

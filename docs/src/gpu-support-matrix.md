@@ -4,7 +4,7 @@
 ran on that GPU. Nothing below is claimed from the dev sandbox (which has
 no GPU). The runtime capability logic itself is tested CPU-side.
 
-**v1.0.1 release note (2026-12-08):** the desktop release adds Windows,
+**v1.0.2 release note (2026-12-08):** the desktop release adds Windows,
 macOS and Linux builds of T4 Studio. The CUDA loader now opens
 `nvcuda.dll`, `libcuda.dylib` or `libcuda.so.1` with `libloading`, so
 the same binary works on all three platforms and still falls back to
@@ -34,3 +34,19 @@ What *is* verified today, on CPU-only machines:
 - capability gating logic (pure functions, unit-tested),
 - buffer API compilation; runtime roundtrip auto-runs in
   `tests/gpu/gpu_smoke.rs` the moment a GPU is present.
+
+## v1.0.2 status
+
+The CUDA runtime gained streams/events, allocation/peak tracking and
+launch validation, and every kernel has a hardware-gated equivalence test
+in `tests/gpu/cuda_validation.rs`. **No GPU was available in the build
+environment, so the table above is unchanged: no kernel was executed and
+no VRAM/throughput number is claimed.** Run the suite on a T4 with:
+
+```bash
+cargo test -p t4-testsuite --test cuda_validation \
+  --features t4-kernels/cuda-kernels -- --ignored --nocapture
+```
+
+The tests are `#[ignore]`d; a skipped GPU test is reported as ignored,
+never as passed.

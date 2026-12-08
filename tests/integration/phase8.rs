@@ -499,6 +499,7 @@ fn double_quant_qlora_end_to_end() -> Result<()> {
             alpha: 4.0,
             target_modules: Vec::new(), // all projections
             seed: 7,
+            dropout: 0.0,
         },
     };
     let inj = enable_qlora(&mut model, &cfg)?;

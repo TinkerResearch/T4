@@ -9,7 +9,7 @@ failure prints the library's own honest error and exits non-zero.
 
 ```console
 $ t4 info
-t4 1.0.1 (rust engine, CPU reference backend)
+t4 1.0.2 (rust engine, CPU reference backend)
 CUDA: not available on this machine (CPU backend active)
 supported architectures (validated end to end): gpt, llama, mistral, qwen
 python: native extension t4_native (Tensor, Var, T4Model, Trainer) — `import t4` after `maturin develop`
@@ -112,3 +112,27 @@ and `cargo run -p t4-bench`.
 integration tests in `crates/t4-cli/tests/cli.rs` run the real binary as a
 subprocess over a synthetic checkpoint — the same testing doctrine as the
 distributed suite's self-spawning processes.
+
+## v1.0.2 — Conversational QLoRA from the CLI
+
+```bash
+t4 train \
+  --model ./CELL-3-base \
+  --data train.jsonl \
+  --mode qlora \
+  --quantization nf4 \
+  --precision fp16 \
+  --assistant-only-loss \
+  --gradient-checkpointing \
+  --packing \
+  --max-seq-length 2048 \
+  --batch-size 1 --grad-accum 8 \
+  --lr 1e-4 --epochs 2 \
+  --eval-data eval.jsonl --eval-steps 50 \
+  --out ./CELL-3-output
+```
+
+Conversational JSONL takes the supervised path (chat template, `-100`
+labels); plain `{"text": ...}` JSONL keeps the original text path. `t4
+export --input ./CELL-3-output/adapter --format hf` exports the adapter.
+

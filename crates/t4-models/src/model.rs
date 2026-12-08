@@ -36,6 +36,37 @@ impl CausalLM {
         }
     }
 
+    /// Forward with an additive attention mask and per-batch position ids
+    /// (v1.0.2 supervised training; see the family `forward_with`).
+    pub fn forward_with_options(
+        &self,
+        input_ids: &Tensor,
+        mask: Option<&Tensor>,
+        positions: Option<&Tensor>,
+    ) -> Result<Var> {
+        match self {
+            CausalLM::Llama(m) => m.forward_with(input_ids, mask, positions),
+            CausalLM::Gpt(m) => m.forward_with(input_ids, mask, positions),
+        }
+    }
+
+    /// Enable activation checkpointing on every block (recompute in
+    /// backward; gradients stay exact, activation memory drops).
+    pub fn set_gradient_checkpointing(&mut self, enabled: bool) {
+        match self {
+            CausalLM::Llama(m) => m.set_gradient_checkpointing(enabled),
+            CausalLM::Gpt(m) => m.set_gradient_checkpointing(enabled),
+        }
+    }
+
+    /// Whether activation checkpointing is enabled.
+    pub fn gradient_checkpointing(&self) -> bool {
+        match self {
+            CausalLM::Llama(m) => m.gradient_checkpointing(),
+            CausalLM::Gpt(m) => m.gradient_checkpointing(),
+        }
+    }
+
     /// **Phase 10 seam** — the token embedding alone: `input_ids` `[B,S]`
     /// → `[B,S,H]` (Llama: `embed_tokens`; GPT: `wte`, no positions).
     /// The VLM's fused-embedding forward starts here (image tokens
@@ -107,6 +138,25 @@ impl CausalLM {
             CausalLM::Llama(m) => m.config(),
             CausalLM::Gpt(m) => m.config(),
         }
+    }
+
+    /// Convert every parameter to `dtype` (the compute dtype). The
+    /// loader brings weights up to F32; this is the door a `float16`
+    /// request uses. Refuses non-float dtypes.
+    pub fn set_compute_dtype(&mut self, dtype: DType) -> Result<()> {
+        if !dtype.is_float() {
+            return Err(Error::UnsupportedDtype {
+                dtype,
+                context: "set_compute_dtype requires a float dtype".into(),
+            });
+        }
+        for (_, v) in self.named_parameters() {
+            if v.dtype() != dtype {
+                let t = v.data().to_dtype(dtype)?;
+                v.set_data(t)?;
+            }
+        }
+        Ok(())
     }
 
     /// Total parameter element count, counting every `named_parameters()`
@@ -253,6 +303,21 @@ impl LlamaCausalLM {
         &self.cfg
     }
 
+    /// Enable/disable activation checkpointing on every block.
+    pub fn set_gradient_checkpointing(&mut self, enabled: bool) {
+        for blk in &mut self.blocks {
+            blk.gradient_checkpointing = enabled;
+        }
+    }
+
+    /// Whether activation checkpointing is enabled.
+    pub fn gradient_checkpointing(&self) -> bool {
+        self.blocks
+            .first()
+            .map(|b| b.gradient_checkpointing)
+            .unwrap_or(false)
+    }
+
     /// Forward over `input_ids` `[batch, seq]` (integer dtype) → logits
     /// `[batch, seq, vocab]`.
     ///
@@ -260,8 +325,20 @@ impl LlamaCausalLM {
     /// [`Self::head`] — the op order is unchanged, so results are
     /// bit-identical to the pre-split forward.
     pub fn forward(&self, input_ids: &Tensor) -> Result<Var> {
+        self.forward_with(input_ids, None, None)
+    }
+
+    /// Forward with an additive attention mask and per-batch position ids
+    /// (v1.0.2 packed-conversation training).
+    pub fn forward_with(
+        &self,
+        input_ids: &Tensor,
+        mask: Option<&Tensor>,
+        positions: Option<&Tensor>,
+    ) -> Result<Var> {
         let tok = self.token_embed(input_ids)?;
-        self.forward_from_embed(&tok)
+        let hn = self.trunk_with(&tok, mask, positions)?;
+        self.head(&hn)
     }
 
     /// Token embedding alone (Phase 10 seam — see
@@ -302,6 +379,16 @@ impl LlamaCausalLM {
     /// The trunk (Phase 10 seam — see [`crate::CausalLM::trunk`]): hidden
     /// states `[B,S,H]` → blocks → final RMSNorm → `[B,S,H]`.
     pub fn trunk(&self, h: &Var) -> Result<Var> {
+        self.trunk_with(h, None, None)
+    }
+
+    /// The trunk with mask/positions (see [`Self::forward_with`]).
+    pub fn trunk_with(
+        &self,
+        h: &Var,
+        mask: Option<&Tensor>,
+        positions: Option<&Tensor>,
+    ) -> Result<Var> {
         let dims = h.dims();
         if dims.len() != 3 || dims[2] != self.cfg.hidden_size {
             return Err(Error::ShapeMismatch {
@@ -316,7 +403,7 @@ impl LlamaCausalLM {
         }
         let mut h = h.clone();
         for blk in &self.blocks {
-            h = blk.forward(&h)?;
+            h = blk.forward_with(&h, mask, positions)?;
         }
         ann::rms_norm(&h, &self.norm, self.cfg.rms_norm_eps)
     }

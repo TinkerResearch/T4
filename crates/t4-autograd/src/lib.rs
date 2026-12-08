@@ -24,8 +24,11 @@ pub mod checkpoint;
 pub mod grad;
 pub mod nn;
 pub mod ops;
+pub mod quantized;
 pub mod var;
 
-pub use checkpoint::{checkpoint, graph_size};
+pub use checkpoint::{checkpoint, checkpoint_always, graph_size};
 pub use grad::{clip_grad_norm, unbroadcast};
+pub use ops::{dropout, dropout_active, dropout_seed, set_dropout_active, set_dropout_seed};
+pub use quantized::linear_4bit;
 pub use var::{Var, VarStats};

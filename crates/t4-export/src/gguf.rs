@@ -769,18 +769,18 @@ mod tests {
         h.u32(1); // F16
         h.u64(32); // offset: after a's padded blob
                    // data section starts aligned to 32 from the infos end:
-        while h.0.len() % 32 != 0 {
+        while !h.0.len().is_multiple_of(32) {
             h.0.push(0);
         }
         for v in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0] {
             h.f32v(v);
         }
-        while h.0.len() % 32 != 0 {
+        while !h.0.len().is_multiple_of(32) {
             h.0.push(0);
         }
         h.f16_bits(0.5);
         h.f16_bits(-1.25);
-        while h.0.len() % 32 != 0 {
+        while !h.0.len().is_multiple_of(32) {
             h.0.push(0);
         }
         assert_eq!(got, h.0, "writer bytes must match the hand encoder");
@@ -876,7 +876,10 @@ mod tests {
         let f = read_bytes(&bytes).unwrap();
         assert_eq!(f.tensors.len(), 3);
         // data start: 4 + 4 + 8 + 8 + kv(23) + infos... just check the tail:
-        assert!(bytes.len() % 32 == 0, "file size must be 32-aligned");
+        assert!(
+            bytes.len().is_multiple_of(32),
+            "file size must be 32-aligned"
+        );
         assert_eq!(bytes.len() % ALIGNMENT as usize, 0);
         // each blob occupies exactly one 32-byte block here
         let _ = (f.metadata.len(),);

@@ -3,7 +3,7 @@
 An independent LLM training acceleration framework implemented in Rust
 (tensors, autograd, CUDA layer) with native Python bindings.
 
-What actually works in this version (v1.0.1, Phases 1-12):
+What actually works in this version (v1.0.2, Phases 1-21):
     * ``Tensor`` — CPU tensor engine (broadcasting, matmul, softmax,
       reductions, f16/bf16 round-trips).
     * ``Var`` — reverse-mode automatic differentiation with
@@ -16,10 +16,13 @@ What actually works in this version (v1.0.1, Phases 1-12):
       save/load/merge, and export (``save_pretrained`` HF directory,
       ``to_gguf`` llama.cpp container).
     * ``Tokenizer`` — ByteLevel-BPE interop (``encode`` / ``decode``).
-    * ``Trainer`` — the full training engine over a JSONL dataset (mode
-      full/lora/qlora, epochs, batch size, gradient accumulation, LR
-      schedule, optimizer adamw/adamw8bit, checkpoints + auto-recovery)
-      — the same loop the Rust suites and the ``t4`` CLI drive.
+    * ``Trainer`` — the full training engine over a JSONL dataset or a
+      conversational list: mode full/lora/qlora, epochs, batch size,
+      gradient accumulation, LR schedules, AdamW/8-bit, assistant-only
+      loss, gradient checkpointing, evaluation, atomic checkpoints with
+      integrity manifests and auto-recovery. The v1.0.2 target workflow is
+      ``T4Model.from_pretrained(..., quantization="nf4")`` →
+      ``enable_lora`` → ``Trainer(...).train()`` → ``save_model``.
     * ``RLTrainer`` — the Phase 10 RL engine: reward modeling
       (Bradley-Terry), DPO, GRPO and PPO over a ``T4Model``, with
       Python reward callables for GRPO/PPO.
@@ -33,7 +36,7 @@ silent no-op; see IMPLEMENTATION_STATUS.md and ROADMAP.md):
       transports — each errors loudly at its own door with the reason.
 """
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 __rust_version__ = None  # filled after the native import below
 
 try:

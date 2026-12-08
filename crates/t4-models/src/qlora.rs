@@ -49,8 +49,9 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use t4_core::{Error, Result};
-use t4_quant::{dequantize_4bit, quantize_4bit, FourBitScheme, Quantized4};
+use t4_core::{DType, Error, Result};
+use t4_quant::{dequantize_4bit, dq_effective_scales, quantize_4bit, FourBitScheme, Quantized4};
+use t4_tensor::Tensor;
 
 use crate::lora::{inject_into_block, BlockLora, LoraConfig, MergeReport, WeightOrientation};
 use crate::{CausalLM, GptBlock, TransformerBlock};
@@ -164,7 +165,10 @@ pub struct QloraInjection {
 trait BlockQuant {
     fn push_quant(&mut self, target: String, q: Quantized4);
     fn quant_list(&self) -> &[(String, Quantized4)];
+    fn quant_list_mut(&mut self) -> &mut [(String, Quantized4)];
+    fn dq_list(&self) -> &[(String, t4_quant::DqScales)];
     fn push_quant_dq(&mut self, target: String, dq: t4_quant::DqScales);
+    fn set_payload_only(&mut self);
 }
 
 impl BlockQuant for TransformerBlock {
@@ -174,8 +178,17 @@ impl BlockQuant for TransformerBlock {
     fn quant_list(&self) -> &[(String, Quantized4)] {
         &self.qlora
     }
+    fn quant_list_mut(&mut self) -> &mut [(String, Quantized4)] {
+        &mut self.qlora
+    }
+    fn dq_list(&self) -> &[(String, t4_quant::DqScales)] {
+        &self.qlora_dq
+    }
     fn push_quant_dq(&mut self, target: String, dq: t4_quant::DqScales) {
         self.qlora_dq.push((target, dq));
+    }
+    fn set_payload_only(&mut self) {
+        self.qlora_payload_only = true;
     }
 }
 
@@ -186,8 +199,17 @@ impl BlockQuant for GptBlock {
     fn quant_list(&self) -> &[(String, Quantized4)] {
         &self.qlora
     }
+    fn quant_list_mut(&mut self) -> &mut [(String, Quantized4)] {
+        &mut self.qlora
+    }
+    fn dq_list(&self) -> &[(String, t4_quant::DqScales)] {
+        &self.qlora_dq
+    }
     fn push_quant_dq(&mut self, target: String, dq: t4_quant::DqScales) {
         self.qlora_dq.push((target, dq));
+    }
+    fn set_payload_only(&mut self) {
+        self.qlora_payload_only = true;
     }
 }
 
@@ -369,9 +391,6 @@ impl CausalLM {
 ///   same way — the three states (plain / lora / qlora) never mix.
 pub fn enable_qlora(model: &mut CausalLM, config: &QloraConfig) -> Result<QloraInjection> {
     config.validate()?;
-    let targets = config.lora.resolve_targets(model)?;
-    // A QLoRA model carries both states; check the more specific one
-    // first so the error names the right merge door.
     if model.has_qlora() {
         return Err(Error::InvalidArgument(
             "enable_qlora: this model already carries a quantized (QLoRA) base — merge_qlora \
@@ -386,72 +405,245 @@ pub fn enable_qlora(model: &mut CausalLM, config: &QloraConfig) -> Result<QloraI
                 .into(),
         ));
     }
+    let mut inj = quantize_base(model, config.scheme, config.group_size, config.double_quant)?;
+    let targets = config.lora.resolve_targets(model)?;
+    let mut adapters = 0usize;
+    match model {
+        CausalLM::Llama(m) => {
+            for (i, blk) in m.blocks.iter_mut().enumerate() {
+                adapters +=
+                    inject_into_block(blk, &targets, &config.lora, i, WeightOrientation::OutByIn)?;
+            }
+        }
+        CausalLM::Gpt(m) => {
+            for (i, blk) in m.blocks.iter_mut().enumerate() {
+                adapters +=
+                    inject_into_block(blk, &targets, &config.lora, i, WeightOrientation::InByOut)?;
+            }
+        }
+    }
+    inj.adapters = adapters;
+    inj.quantized_weights = adapters;
+    inj.adapter_parameters = model.lora_parameters().iter().map(|(_, v)| v.numel()).sum();
+    inj.targets = targets;
+    Ok(inj)
+}
 
-    let (scheme, group_size) = (config.scheme, config.group_size);
+/// Quantize **only the base** (v1.0.2): every targeted linear weight is
+/// replaced by its group-wise 4-bit payload, the whole base is frozen, and
+/// no adapter is injected. This is the first half of the target workflow —
+/// `from_pretrained(..., quantization="nf4")` calls it, then the user
+/// injects adapters with `enable_lora(rank, alpha, ...)`.
+///
+/// Returns the quantization report (`adapters` is 0 by construction).
+pub fn quantize_base(
+    model: &mut CausalLM,
+    scheme: FourBitScheme,
+    group_size: usize,
+    double_quant: bool,
+) -> Result<QloraInjection> {
+    if group_size == 0 {
+        return Err(Error::InvalidArgument(
+            "quantize_base: group_size must be >= 1".into(),
+        ));
+    }
+    if model.has_qlora() {
+        return Err(Error::InvalidArgument(
+            "quantize_base: the model already carries a quantized base".into(),
+        ));
+    }
+    let targets = LoraConfig::default().resolve_targets(model)?;
     let mut elements = 0usize;
     let mut full_bytes = 0usize;
     let mut packed_bytes = 0usize;
     let mut max_err = 0.0f64;
-    let mut adapters = 0usize;
-
+    let mut quantized_weights = 0usize;
     match model {
         CausalLM::Llama(m) => {
             m.embed_tokens.set_requires_grad(false);
             m.norm.set_requires_grad(false);
-            m.lm_head.set_requires_grad(false); // tied shares the node: one flag
-            for (i, blk) in m.blocks.iter_mut().enumerate() {
+            m.lm_head.set_requires_grad(false);
+            for blk in m.blocks.iter_mut() {
                 let (e, f, p, err) = quantize_block_targets(
                     blk,
                     &targets,
                     scheme,
                     group_size,
-                    config.double_quant,
+                    double_quant,
                     WeightOrientation::OutByIn,
                 )?;
                 elements += e;
                 full_bytes += f;
                 packed_bytes += p;
                 max_err = max_err.max(err);
-                adapters +=
-                    inject_into_block(blk, &targets, &config.lora, i, WeightOrientation::OutByIn)?;
+                quantized_weights += targets.len();
             }
         }
         CausalLM::Gpt(m) => {
-            m.wte.set_requires_grad(false); // lm_head is the same node
+            m.wte.set_requires_grad(false);
             m.wpe.set_requires_grad(false);
             m.ln_f_w.set_requires_grad(false);
             m.ln_f_b.set_requires_grad(false);
-            for (i, blk) in m.blocks.iter_mut().enumerate() {
+            for blk in m.blocks.iter_mut() {
                 let (e, f, p, err) = quantize_block_targets(
                     blk,
                     &targets,
                     scheme,
                     group_size,
-                    config.double_quant,
+                    double_quant,
                     WeightOrientation::InByOut,
                 )?;
                 elements += e;
                 full_bytes += f;
                 packed_bytes += p;
                 max_err = max_err.max(err);
-                adapters +=
-                    inject_into_block(blk, &targets, &config.lora, i, WeightOrientation::InByOut)?;
+                quantized_weights += targets.len();
             }
         }
     }
-
-    let adapter_parameters = model.lora_parameters().iter().map(|(_, v)| v.numel()).sum();
     Ok(QloraInjection {
-        quantized_weights: adapters,
+        quantized_weights,
         base_elements: elements,
         base_bytes_full: full_bytes,
         base_bytes_packed: packed_bytes,
         max_error: max_err,
-        adapters,
-        adapter_parameters,
+        adapters: 0,
+        adapter_parameters: 0,
         targets,
-        double_quant: config.double_quant,
+        double_quant,
     })
+}
+
+/// Compact one block's quantized payloads: fold double-quantized scales
+/// into the in-memory payload (so the forward sees the DQ values), then
+/// replace the dense weight data with a broadcast zero.
+fn compact_block<B: crate::lora::BlockLora + BlockQuant>(
+    block: &mut B,
+    count: &mut usize,
+) -> Result<()> {
+    let dq: Vec<(String, t4_quant::DqScales)> = block.dq_list().to_vec();
+    let targets: Vec<String> = block.quant_list().iter().map(|(t, _)| t.clone()).collect();
+    for target in targets {
+        if let Some((_, scales)) = dq.iter().find(|(t, _)| *t == target) {
+            if let Some((_, q)) = block
+                .quant_list_mut()
+                .iter_mut()
+                .find(|(t, _)| *t == target)
+            {
+                q.scales = dq_effective_scales(scales)?;
+            }
+        }
+        let w = block
+            .lora_weight(&target)
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "compact_quantized_base: target '{target}' has no weight"
+                ))
+            })?
+            .clone();
+        let shape = w.data().shape().clone();
+        let dtype = w.dtype();
+        w.set_data(Tensor::broadcast_zero(shape, dtype)?)?;
+        *count += 1;
+    }
+    block.set_payload_only();
+    Ok(())
+}
+
+/// Switch the model to **payload-only** QLoRA storage (v1.0.2).
+///
+/// Every quantized base weight Var keeps its shape and dtype contract but
+/// its dense data is replaced by a one-element broadcast zero; the
+/// forwards then compute straight off the packed 4-bit payloads
+/// (`t4_autograd::linear_4bit`), and only a transient dequantization
+/// happens inside the backward to form the activation gradient. This is
+/// what keeps a 4-bit base from silently occupying a full-precision copy
+/// during training.
+///
+/// Returns the number of base weights compacted. Call
+/// [`expand_quantized_base`] before exporting/merging or running any code
+/// path that reads the dense weight data.
+pub fn compact_quantized_base(model: &mut CausalLM) -> Result<usize> {
+    let mut count = 0usize;
+    match model {
+        CausalLM::Llama(m) => {
+            for blk in m.blocks.iter_mut() {
+                compact_block(blk, &mut count)?;
+            }
+        }
+        CausalLM::Gpt(m) => {
+            for blk in m.blocks.iter_mut() {
+                compact_block(blk, &mut count)?;
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Reverse [`compact_quantized_base`]: dequantize every packed payload
+/// back into the weight Vars and clear the payload-only flag. Required
+/// before merging, exporting or any dense read of the base weights.
+pub fn expand_quantized_base(model: &mut CausalLM) -> Result<usize> {
+    let mut count = 0usize;
+    match model {
+        CausalLM::Llama(m) => {
+            for blk in m.blocks.iter_mut() {
+                if !blk.qlora_payload_only {
+                    continue;
+                }
+                let targets: Vec<(String, Quantized4)> = blk.qlora.clone();
+                for (target, q) in targets {
+                    let dtype = blk
+                        .lora_weight(&target)
+                        .map(|w| w.dtype())
+                        .unwrap_or(DType::F32);
+                    let dq = dequantize_4bit(&q)?.to_dtype(dtype)?;
+                    blk.lora_weight(&target)
+                        .ok_or_else(|| {
+                            Error::InvalidArgument(format!(
+                                "expand_quantized_base: target '{target}' has no weight"
+                            ))
+                        })?
+                        .set_data(dq)?;
+                    count += 1;
+                }
+                blk.qlora_payload_only = false;
+            }
+        }
+        CausalLM::Gpt(m) => {
+            for blk in m.blocks.iter_mut() {
+                if !blk.qlora_payload_only {
+                    continue;
+                }
+                let targets: Vec<(String, Quantized4)> = blk.qlora.clone();
+                for (target, q) in targets {
+                    let dtype = blk
+                        .lora_weight(&target)
+                        .map(|w| w.dtype())
+                        .unwrap_or(DType::F32);
+                    let dq = dequantize_4bit(&q)?.to_dtype(dtype)?;
+                    blk.lora_weight(&target)
+                        .ok_or_else(|| {
+                            Error::InvalidArgument(format!(
+                                "expand_quantized_base: target '{target}' has no weight"
+                            ))
+                        })?
+                        .set_data(dq)?;
+                    count += 1;
+                }
+                blk.qlora_payload_only = false;
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Whether the model is currently in payload-only QLoRA storage.
+pub fn uses_compact_quantized_base(model: &CausalLM) -> bool {
+    match model {
+        CausalLM::Llama(m) => m.blocks.iter().any(|b| b.qlora_payload_only),
+        CausalLM::Gpt(m) => m.blocks.iter().any(|b| b.qlora_payload_only),
+    }
 }
 
 /// Merge the QLoRA model back into an ordinary full-parameter model:
@@ -461,6 +653,9 @@ pub fn enable_qlora(model: &mut CausalLM, config: &QloraConfig) -> Result<QloraI
 ///
 /// Errors when no quantized base is present.
 pub fn merge_qlora(model: &mut CausalLM) -> Result<MergeReport> {
+    if uses_compact_quantized_base(model) {
+        expand_quantized_base(model)?;
+    }
     if !model.has_qlora() {
         return Err(Error::InvalidArgument(
             "merge_qlora: no quantized (QLoRA) base is present (enable_qlora first)".into(),
@@ -532,15 +727,42 @@ pub fn load_qlora_adapter(model: &mut CausalLM, dir: &str) -> Result<()> {
         .map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
     let lora_cfg = LoraConfig::from_json(&cfg_json)?;
 
-    enable_qlora(
-        model,
-        &QloraConfig {
-            scheme: qcfg.scheme,
-            group_size: qcfg.group_size,
-            double_quant: qcfg.double_quant,
-            lora: lora_cfg,
-        },
-    )?;
+    if model.has_qlora() {
+        // The base is already quantized (e.g. `from_pretrained(...,
+        // quantization="nf4")`): validate the config and inject adapters
+        // over it instead of re-quantizing.
+        let current = model.quant_config().expect("has_qlora checked");
+        if current != qcfg {
+            return Err(Error::InvalidArgument(format!(
+                "adapter quantization ({:?}, groups {}) does not match this model's \
+                 ({:?}, groups {})",
+                qcfg.scheme, qcfg.group_size, current.scheme, current.group_size
+            )));
+        }
+        let targets = lora_cfg.resolve_targets(model)?;
+        match model {
+            CausalLM::Llama(m) => {
+                for (i, blk) in m.blocks.iter_mut().enumerate() {
+                    inject_into_block(blk, &targets, &lora_cfg, i, WeightOrientation::OutByIn)?;
+                }
+            }
+            CausalLM::Gpt(m) => {
+                for (i, blk) in m.blocks.iter_mut().enumerate() {
+                    inject_into_block(blk, &targets, &lora_cfg, i, WeightOrientation::InByOut)?;
+                }
+            }
+        }
+    } else {
+        enable_qlora(
+            model,
+            &QloraConfig {
+                scheme: qcfg.scheme,
+                group_size: qcfg.group_size,
+                double_quant: qcfg.double_quant,
+                lora: lora_cfg,
+            },
+        )?;
+    }
     crate::lora::fill_adapters(model, dir_path)
 }
 
@@ -617,6 +839,7 @@ mod tests {
                 alpha: 4.0,
                 target_modules: Vec::new(), // all projections
                 seed: 7,
+                dropout: 0.0,
             },
         }
     }
@@ -991,6 +1214,7 @@ mod tests {
                 alpha: 8.0,
                 target_modules: vec!["self_attn.q_proj".into()],
                 seed: 3,
+                dropout: 0.0,
             },
         };
         let json = serde_json::to_string(&cfg).unwrap();
@@ -1021,6 +1245,7 @@ mod tests {
                 alpha: 4.0,
                 target_modules: Vec::new(),
                 seed: 7,
+                dropout: 0.0,
             },
         }
     }

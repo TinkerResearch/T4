@@ -72,6 +72,10 @@ pub struct JobConfig {
     pub resume: bool,
     pub export_after: Option<String>,
     pub export_name: String,
+    pub assistant_only_loss: bool,
+    pub gradient_checkpointing: bool,
+    pub packing: bool,
+    pub compact_qlora: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +239,7 @@ pub fn run_training(
                     alpha: cfg.lora_alpha,
                     target_modules: Vec::new(),
                     seed: cfg.seed,
+                    dropout: 0.0,
                 },
             )
             .map_err(err)?;
@@ -265,11 +270,21 @@ pub fn run_training(
                         alpha: cfg.lora_alpha,
                         target_modules: Vec::new(),
                         seed: cfg.seed,
+                        dropout: 0.0,
                     },
                     double_quant: cfg.qlora_double_quant,
                 },
             )
             .map_err(err)?;
+            if cfg.compact_qlora {
+                let n = t4_models::qlora::compact_quantized_base(&mut model).map_err(err)?;
+                log(
+                    tx,
+                    started,
+                    LogLevel::Info,
+                    format!("Compacted {n} quantized base weights to payload-only storage"),
+                );
+            }
             log(
                 tx,
                 started,
@@ -289,52 +304,90 @@ pub fn run_training(
 
     // -- data --------------------------------------------------------------
     stage(tx, "Preparing dataset");
-    let tok_path = Path::new(&cfg.model_dir).join("tokenizer.json");
-    if !tok_path.is_file() {
-        return Err(format!(
-            "No tokenizer.json in {} — a fine-tuning checkpoint needs its tokenizer.",
-            cfg.model_dir
-        ));
-    }
-    let tokenizer =
-        t4_models::Tokenizer::from_file(tok_path.to_string_lossy().as_ref()).map_err(err)?;
-    let records = t4_data::read_jsonl(&cfg.dataset_path).map_err(err)?;
-    let seqs = t4_data::tokenize_records(&records, &tokenizer).map_err(err)?;
-    let sep = tokenizer.token_to_id("Ġ");
-    let packed = t4_data::pack_blocks(&seqs, cfg.seq_len, sep).map_err(err)?;
-    let batches = t4_data::make_batches(&packed, cfg.batch_size, cfg.seed).map_err(err)?;
-    if batches.is_empty() {
-        return Err(format!(
-            "The dataset produced no {}‑token blocks. Add more text or lower the sequence \
-             length.",
-            cfg.seq_len
-        ));
-    }
-    log(
-        tx,
-        started,
-        LogLevel::Ok,
-        format!(
-            "Dataset: {} records → {} blocks of {} tokens → {} batches of [{}, {}]",
-            records.len(),
-            packed.blocks.len(),
+    let tokenizer = t4_models::Tokenizer::from_model_dir(Path::new(&cfg.model_dir)).map_err(err)?;
+    let conversations = t4_data::read_conversations(&cfg.dataset_path);
+    let mut supervised = Vec::new();
+    let mut batches = Vec::new();
+    if let Ok(conversations) = &conversations {
+        let samples = t4_data::tokenize_conversations(
+            conversations,
+            &tokenizer,
             cfg.seq_len,
-            batches.len(),
-            cfg.batch_size,
-            cfg.seq_len
-        ),
-    );
-    if packed.tokens_dropped > 0 {
+            cfg.assistant_only_loss,
+            true,
+        )
+        .map_err(err)?;
+        let pad = tokenizer.pad_token_id().unwrap_or(0);
+        let built = if cfg.packing {
+            let (blocks, dropped) = t4_data::pack_supervised(&samples, cfg.seq_len).map_err(err)?;
+            if dropped > 0 {
+                log(
+                    tx,
+                    started,
+                    LogLevel::Warn,
+                    format!("{dropped} tail tokens dropped by padding-free packing"),
+                );
+            }
+            t4_data::make_supervised_batches(&blocks, cfg.batch_size, cfg.seed, pad)
+        } else {
+            t4_data::make_supervised_batches(&samples, cfg.batch_size, cfg.seed, pad)
+        }
+        .map_err(err)?;
         log(
             tx,
             started,
-            LogLevel::Warn,
+            LogLevel::Ok,
             format!(
-                "{} trailing tokens were dropped (a partial block); add text or lower the \
-                 sequence length to use them.",
-                packed.tokens_dropped
+                "Dataset: {} conversations → {} samples → {} batches (assistant-only loss: {})",
+                conversations.len(),
+                samples.len(),
+                built.len(),
+                cfg.assistant_only_loss
             ),
         );
+        supervised = built
+            .iter()
+            .map(t4_trainer::TrainingBatch::from_supervised)
+            .collect();
+    } else {
+        let records = t4_data::read_jsonl(&cfg.dataset_path).map_err(err)?;
+        let seqs = t4_data::tokenize_records(&records, &tokenizer).map_err(err)?;
+        let sep = tokenizer.token_to_id("Ġ");
+        let packed = t4_data::pack_blocks(&seqs, cfg.seq_len, sep).map_err(err)?;
+        batches = t4_data::make_batches(&packed, cfg.batch_size, cfg.seed).map_err(err)?;
+        if batches.is_empty() {
+            return Err(format!(
+                "The dataset produced no {}‑token blocks. Add more text or lower the sequence \
+                 length.",
+                cfg.seq_len
+            ));
+        }
+        log(
+            tx,
+            started,
+            LogLevel::Ok,
+            format!(
+                "Dataset: {} records → {} blocks of {} tokens → {} batches of [{}, {}]",
+                records.len(),
+                packed.blocks.len(),
+                cfg.seq_len,
+                batches.len(),
+                cfg.batch_size,
+                cfg.seq_len
+            ),
+        );
+        if packed.tokens_dropped > 0 {
+            log(
+                tx,
+                started,
+                LogLevel::Warn,
+                format!(
+                    "{} trailing tokens were dropped (a partial block); add text or lower the \
+                     sequence length to use them.",
+                    packed.tokens_dropped
+                ),
+            );
+        }
     }
 
     // -- trainer -----------------------------------------------------------
@@ -342,7 +395,12 @@ pub fn run_training(
         "adamw8bit" => t4_trainer::OptimizerKind::AdamW8Bit,
         _ => t4_trainer::OptimizerKind::AdamW,
     };
-    let total_steps = (batches.len() * cfg.epochs)
+    let per_epoch = if supervised.is_empty() {
+        batches.len()
+    } else {
+        supervised.len()
+    };
+    let total_steps = (per_epoch * cfg.epochs)
         .div_ceil(cfg.grad_accum.max(1))
         .max(1);
     let trainer_cfg = t4_trainer::TrainerConfig {
@@ -366,37 +424,53 @@ pub fn run_training(
         auto_recovery: cfg.resume,
         seed: cfg.seed,
         optimizer,
+        assistant_only_loss: cfg.assistant_only_loss,
+        gradient_checkpointing: cfg.gradient_checkpointing,
+        max_seq_length: Some(cfg.seq_len),
         ..Default::default()
     };
     let trainer = t4_trainer::Trainer::new(trainer_cfg);
     trainer.validate().map_err(err)?;
 
     stage(tx, "Training");
-    let tokens_per_micro = (cfg.batch_size * cfg.seq_len) as f64;
-    let run = trainer
-        .train_with_callback(&model, &batches, Some(cfg.output_dir.as_str()), |p| {
-            let _ = tx.send(WorkerMsg::Progress(Progress {
-                epoch: p.epoch,
-                epochs: p.epochs,
-                micro_step: p.micro_step,
-                total_micros: p.total_micros,
-                optimizer_step: p.optimizer_step,
-                total_steps: p.total_steps,
-                loss: p.loss,
-                elapsed_secs: p.elapsed_secs,
-                tokens_per_sec: if p.elapsed_secs > 0.0 {
-                    (p.micro_step as f64 * tokens_per_micro) / p.elapsed_secs
-                } else {
-                    0.0
-                },
-            }));
-            if cancel.load(Ordering::Relaxed) {
-                t4_trainer::TrainControl::Stop
-            } else {
-                t4_trainer::TrainControl::Continue
-            }
-        })
-        .map_err(err)?;
+    let mut progress = |p: &t4_trainer::TrainProgress| {
+        let _ = tx.send(WorkerMsg::Progress(Progress {
+            epoch: p.epoch,
+            epochs: p.epochs,
+            micro_step: p.micro_step,
+            total_micros: p.total_micros,
+            optimizer_step: p.optimizer_step,
+            total_steps: p.total_steps,
+            loss: p.loss,
+            elapsed_secs: p.elapsed_secs,
+            tokens_per_sec: p.tokens_per_sec,
+        }));
+        if cancel.load(Ordering::Relaxed) {
+            t4_trainer::TrainControl::Stop
+        } else {
+            t4_trainer::TrainControl::Continue
+        }
+    };
+    let run = if !supervised.is_empty() {
+        trainer
+            .train_supervised_with_eval(
+                &mut model,
+                &supervised,
+                &[],
+                Some(cfg.output_dir.as_str()),
+                &mut progress,
+            )
+            .map_err(err)?
+    } else {
+        trainer
+            .train_with_callback(
+                &model,
+                &batches,
+                Some(cfg.output_dir.as_str()),
+                &mut progress,
+            )
+            .map_err(err)?
+    };
 
     if run.cancelled {
         log(
@@ -787,6 +861,10 @@ pub fn selftest() -> Result<String, String> {
         resume: false,
         export_after: Some("gguf".into()),
         export_name: "t4-studio-selftest".into(),
+        assistant_only_loss: false,
+        gradient_checkpointing: false,
+        packing: false,
+        compact_qlora: true,
     };
     let (tx, _rx) = std::sync::mpsc::channel();
     let cancel = AtomicBool::new(false);

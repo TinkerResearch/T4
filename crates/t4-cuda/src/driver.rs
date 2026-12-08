@@ -17,6 +17,8 @@ pub(crate) type CUresult = u32;
 pub(crate) type CUdevice = u32;
 pub(crate) type CUcontext = *mut c_void;
 pub(crate) type CUdeviceptr = u64;
+pub(crate) type CUstream = *mut c_void;
+pub(crate) type CUevent = *mut c_void;
 
 /// CUDA_SUCCESS.
 const CU_SUCCESS: CUresult = 0;
@@ -54,6 +56,16 @@ pub(crate) struct Driver {
     pub cu_mem_alloc_host:
         unsafe extern "system" fn(ptr: *mut *mut c_void, bytes: usize) -> CUresult,
     pub cu_mem_free_host: unsafe extern "system" fn(ptr: *mut c_void) -> CUresult,
+    pub cu_ctx_synchronize: unsafe extern "system" fn() -> CUresult,
+    pub cu_stream_create: unsafe extern "system" fn(stream: *mut CUstream, flags: u32) -> CUresult,
+    pub cu_stream_destroy: unsafe extern "system" fn(stream: CUstream) -> CUresult,
+    pub cu_stream_synchronize: unsafe extern "system" fn(stream: CUstream) -> CUresult,
+    pub cu_event_create: unsafe extern "system" fn(event: *mut CUevent, flags: u32) -> CUresult,
+    pub cu_event_record: unsafe extern "system" fn(event: CUevent, stream: CUstream) -> CUresult,
+    pub cu_event_synchronize: unsafe extern "system" fn(event: CUevent) -> CUresult,
+    pub cu_event_destroy: unsafe extern "system" fn(event: CUevent) -> CUresult,
+    pub cu_event_elapsed_time:
+        unsafe extern "system" fn(ms: *mut f32, start: CUevent, end: CUevent) -> CUresult,
     pub cu_get_error_string:
         unsafe extern "system" fn(err: CUresult, msg: *mut *const c_char) -> CUresult,
 }
@@ -198,6 +210,39 @@ fn load_driver() -> Result<Driver> {
             unsafe extern "system" fn(*mut c_void) -> CUresult,
             "cuMemFreeHost"
         ),
+        cu_ctx_synchronize: sym!(unsafe extern "system" fn() -> CUresult, "cuCtxSynchronize"),
+        cu_stream_create: sym!(
+            unsafe extern "system" fn(*mut CUstream, u32) -> CUresult,
+            "cuStreamCreate"
+        ),
+        cu_stream_destroy: sym!(
+            unsafe extern "system" fn(CUstream) -> CUresult,
+            "cuStreamDestroy"
+        ),
+        cu_stream_synchronize: sym!(
+            unsafe extern "system" fn(CUstream) -> CUresult,
+            "cuStreamSynchronize"
+        ),
+        cu_event_create: sym!(
+            unsafe extern "system" fn(*mut CUevent, u32) -> CUresult,
+            "cuEventCreate"
+        ),
+        cu_event_record: sym!(
+            unsafe extern "system" fn(CUevent, CUstream) -> CUresult,
+            "cuEventRecord"
+        ),
+        cu_event_synchronize: sym!(
+            unsafe extern "system" fn(CUevent) -> CUresult,
+            "cuEventSynchronize"
+        ),
+        cu_event_destroy: sym!(
+            unsafe extern "system" fn(CUevent) -> CUresult,
+            "cuEventDestroy"
+        ),
+        cu_event_elapsed_time: sym!(
+            unsafe extern "system" fn(*mut f32, CUevent, CUevent) -> CUresult,
+            "cuEventElapsedTime"
+        ),
         cu_get_error_string: sym!(
             unsafe extern "system" fn(CUresult, *mut *const c_char) -> CUresult,
             "cuGetErrorString"
@@ -251,6 +296,13 @@ pub(crate) fn init_once() -> Result<()> {
     let stored = r.map_err(|e| e.to_string());
     let _ = INIT.set(stored.clone());
     stored.map_err(Error::Cuda)
+}
+
+/// Synchronize the calling thread's current CUDA context. Used after
+/// every kernel launch to turn asynchronous launch errors into `Error::Cuda`.
+pub fn synchronize_current() -> Result<()> {
+    let d = driver()?;
+    unsafe { check((d.cu_ctx_synchronize)()) }
 }
 
 /// Query a device attribute (int).

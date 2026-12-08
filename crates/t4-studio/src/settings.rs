@@ -31,6 +31,14 @@ pub struct Settings {
     pub export_after: String,
     pub export_format: String,
     pub advanced_open: bool,
+    /// v1.0.2: loss only on assistant tokens.
+    pub assistant_only_loss: bool,
+    /// v1.0.2: recompute activations in backward.
+    pub gradient_checkpointing: bool,
+    /// v1.0.2: pack conversations into fixed blocks (padding-free).
+    pub packing: bool,
+    /// v1.0.2: keep the QLoRA base in packed 4-bit storage.
+    pub compact_qlora: bool,
 }
 
 impl Default for Settings {
@@ -61,6 +69,10 @@ impl Default for Settings {
             export_after: String::new(),
             export_format: "gguf".into(),
             advanced_open: false,
+            assistant_only_loss: false,
+            gradient_checkpointing: false,
+            packing: false,
+            compact_qlora: true,
         }
     }
 }

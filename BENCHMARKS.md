@@ -35,3 +35,29 @@ composites):
 - AdamW step (1M params): **82.9 M param/s**
 - activation checkpointing (10-op chain): 1.24× wall-clock cost for a
   **10× tape reduction** — the measured compute-for-memory trade
+
+## v1.0.2 — GPU readiness and memory accounting
+
+No NVIDIA GPU was available for this release, so **no CUDA, FP16, VRAM or
+kernel-equivalence benchmark is reported**. What was added:
+
+- `tests/gpu/cuda_validation.rs` — hardware-gated per-kernel equivalence,
+  edge dimensions, invalid inputs, allocation-leak and event-timing
+  probes. Run it on a T4 with the `cuda-kernels` feature; ignored tests
+  are never reported as passed.
+- `TrainingRun::metrics` — real tokens, tokens/s, steps/s, elapsed time,
+  gradient norm and process peak RSS, printed by `t4 train` and returned
+  by the Python `Trainer`.
+- Payload-only QLoRA storage: the resident base weight bytes drop from
+  `rows × cols × dtype_size` to the packed payload + scales; the exact
+  numbers depend on the checkpoint and are printed by
+  `from_pretrained(..., quantization=...)`/`quantize_base` reports.
+- `t4 bench` remains the CPU reference harness. A GPU comparison matrix
+  (CPU vs CUDA, FP32 vs FP16, full vs QLoRA peak VRAM, flash vs composite)
+  is populated only by running the new suite on hardware.
+
+The compatibility matrix distinguishes **implemented**, **CPU validated**,
+**CUDA compiled**, **CUDA runtime validated** and **end-to-end training
+validated**; v1.0.2 sits at "CUDA compiled / CPU validated" for the GPU
+rows.
+

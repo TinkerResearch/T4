@@ -77,7 +77,7 @@ impl VisionConfig {
 
     /// Validate the internal consistency (divisibilities, positivity).
     pub fn validate(&self) -> Result<()> {
-        if self.patch_size == 0 || self.image_size % self.patch_size != 0 {
+        if self.patch_size == 0 || !self.image_size.is_multiple_of(self.patch_size) {
             return Err(Error::InvalidArgument(format!(
                 "image_size {} not divisible by patch_size {}",
                 self.image_size, self.patch_size
@@ -86,7 +86,7 @@ impl VisionConfig {
         if self.channels == 0 {
             return Err(Error::InvalidArgument("channels must be >= 1".into()));
         }
-        if self.num_heads == 0 || self.vision_dim % self.num_heads != 0 {
+        if self.num_heads == 0 || !self.vision_dim.is_multiple_of(self.num_heads) {
             return Err(Error::InvalidArgument(format!(
                 "vision_dim {} not divisible by num_heads {}",
                 self.vision_dim, self.num_heads

@@ -332,6 +332,7 @@ fn lora_config() -> LoraConfig {
         alpha: 4.0,
         target_modules: Vec::new(), // all seven projections
         seed: 7,
+        dropout: 0.0,
     }
 }
 
@@ -345,6 +346,7 @@ fn lora_acceptance_config() -> LoraConfig {
         alpha: 16.0,
         target_modules: Vec::new(),
         seed: 7,
+        dropout: 0.0,
     }
 }
 

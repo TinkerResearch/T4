@@ -300,6 +300,7 @@ fn qlora_config(scheme: FourBitScheme, group_size: usize) -> QloraConfig {
             alpha: 4.0,
             target_modules: Vec::new(), // all seven projections
             seed: 7,
+            dropout: 0.0,
         },
     }
 }

@@ -71,6 +71,13 @@ impl CudaContext {
         unsafe { check((d.cu_ctx_set_current)(self.inner.ctx)) }
     }
 
+    /// Synchronize this context (block until every queued kernel/copy
+    /// completes). Async launch errors surface here.
+    pub fn synchronize(&self) -> Result<()> {
+        self.bind()?;
+        crate::driver::synchronize_current()
+    }
+
     /// (free, total) VRAM in bytes on this device.
     pub fn mem_info(&self) -> Result<(u64, u64)> {
         self.bind()?;

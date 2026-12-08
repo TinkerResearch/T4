@@ -72,8 +72,8 @@ impl DType {
     /// API, e.g. `dtype="bf16"`).
     pub fn parse(s: &str) -> Result<DType> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "f64" | "float64" | "double" => Ok(DType::F64),
-            "f32" | "float32" | "float" => Ok(DType::F32),
+            "f64" | "float64" | "double" | "fp64" => Ok(DType::F64),
+            "f32" | "float32" | "float" | "fp32" => Ok(DType::F32),
             "f16" | "float16" | "half" | "fp16" => Ok(DType::F16),
             "bf16" | "bfloat16" => Ok(DType::Bf16),
             "i64" | "int64" | "long" => Ok(DType::I64),

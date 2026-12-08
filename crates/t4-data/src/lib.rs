@@ -20,7 +20,13 @@ use t4_core::{DType, Error, Result, Shape};
 use t4_models::Tokenizer;
 use t4_tensor::Tensor;
 
+pub mod conversation;
 pub mod demo;
+
+pub use conversation::{
+    build_attention_mask, make_batch, make_supervised_batches, pack_supervised, read_conversations,
+    tokenize_conversations, Conversation, SupervisedBatch, SupervisedSample,
+};
 
 /// One record of a JSONL dataset (arbitrary JSON object).
 pub type DatasetRecord = serde_json::Value;

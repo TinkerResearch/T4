@@ -92,6 +92,16 @@ impl std::fmt::Display for ExportKind {
 /// The model must be plain (no injected LoRA/QLoRA state — merge or
 /// reload first).
 pub fn to_safetensors(model: &CausalLM, dir: &str) -> Result<ExportReport> {
+    if crate::qlora::uses_compact_quantized_base(model) {
+        // A payload-only base has no dense weights to write; expand into a
+        // temporary clone-free view by dequantizing through a mutable cast.
+        // `CausalLM` is shared here, so require the caller to expand first.
+        return Err(Error::InvalidArgument(
+            "to_safetensors: the model is in payload-only QLoRA storage — call \
+             t4_models::qlora::expand_quantized_base(&mut model) before exporting"
+                .into(),
+        ));
+    }
     let cfg = model.config();
     reject_injected(model, "safetensors")?;
     std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("{dir}: {e}")))?;
@@ -252,6 +262,14 @@ pub fn gguf_name_to_hf(gguf: &str) -> Option<String> {
 /// * The file carries **no tokenizer** (see the module docs: llama.cpp's
 ///   token-embedding interop is future work).
 pub fn to_gguf(model: &CausalLM, path: &str, name: &str, f16: bool) -> Result<ExportReport> {
+    if crate::qlora::uses_compact_quantized_base(model) {
+        return Err(Error::InvalidArgument(
+            "to_gguf: the model is in payload-only QLoRA storage — call \
+             t4_models::qlora::expand_quantized_base(&mut model) before exporting"
+                .into(),
+        ));
+    }
+
     let cfg = model.config();
     reject_injected(model, "gguf")?;
     match cfg.architecture {
@@ -537,6 +555,7 @@ mod tests {
                 alpha: 4.0,
                 target_modules: vec![],
                 seed: 1,
+                dropout: 0.0,
             },
         )
         .unwrap();

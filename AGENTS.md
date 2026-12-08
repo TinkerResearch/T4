@@ -13,7 +13,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-- MSRV: Rust **1.85** (`rust-version` in the root `Cargo.toml`).
+- MSRV: Rust **1.88** (`rust-version` in the root `Cargo.toml`).
 - Workspace version lives in `[workspace.package]`; all crates inherit it.
   Bump it there and in `python/pyproject.toml` + `python/t4/__init__.py`.
 - The CPU engine is the reference path. CUDA is optional and must always

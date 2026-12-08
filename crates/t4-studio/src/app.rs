@@ -325,6 +325,10 @@ impl StudioApp {
                 Some(self.settings.export_after.clone())
             },
             export_name: "t4-studio".into(),
+            assistant_only_loss: self.settings.assistant_only_loss,
+            gradient_checkpointing: self.settings.gradient_checkpointing,
+            packing: self.settings.packing,
+            compact_qlora: self.settings.compact_qlora,
         };
         let (tx, rx) = channel();
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -1000,6 +1004,15 @@ impl StudioApp {
                                 .range(2..=131_072)
                                 .speed(1.0),
                         );
+                        ui.end_row();
+                        row_label(ui, "Assistant-only loss");
+                        ui.checkbox(&mut self.settings.assistant_only_loss, "");
+                        ui.end_row();
+                        row_label(ui, "Gradient checkpointing");
+                        ui.checkbox(&mut self.settings.gradient_checkpointing, "");
+                        ui.end_row();
+                        row_label(ui, "Packing");
+                        ui.checkbox(&mut self.settings.packing, "");
                         ui.end_row();
                         row_label(ui, "Optimizer");
                         egui::ComboBox::from_id_salt("optimizer")

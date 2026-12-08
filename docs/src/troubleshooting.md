@@ -34,3 +34,25 @@ results are only reported when they actually ran.
 ## Bit-exact expectations
 `Tensor::rand(seed)` and training runs are deterministic (xorshift64*);
 if you need different data, change the seed — never the code.
+
+## v1.0.2 — Common failures
+
+- **`no assistant tokens survive truncation`** — the conversation is longer
+  than `max_seq_length` and truncation removed the assistant turn. Raise
+  the length, shorten earlier turns, or drop the sample.
+- **`assistant_only_loss requires batches with labels`** — the text-only
+  data path has no labels. Use a conversational dataset or set
+  `assistant_only_loss=false`.
+- **`non-finite gradient norm`** — the loss became NaN/Inf. Check labels
+  (a fully ignored batch), learning rate, and quantization error; the
+  trainer refuses to step rather than corrupt weights.
+- **`resume configuration differs from the checkpoint`** — mode, batch
+  size, accumulation, LR/schedule, optimizer, masking or sequence length
+  changed. Start a new output directory or restore the original config.
+- **`checkpoint ... is corrupt`** — a file's size/checksum disagrees with
+  `manifest.json` (interrupted write). Delete that checkpoint; the trainer
+  resumes from the newest valid one.
+- **`payload-only QLoRA storage` on export/merge** — call
+  `expand_quantized_base(&mut model)` first (the Python API does this for
+  `save_pretrained` through a clear error rather than writing zeros).
+

@@ -59,6 +59,10 @@ pub struct GptBlock {
     pub qlora: Vec<(String, t4_quant::Quantized4)>,
     /// The double-quantization halves (Phase 8), as TransformerBlock's.
     pub qlora_dq: Vec<(String, t4_quant::DqScales)>,
+    /// v1.0.2 payload-only QLoRA mode (see `TransformerBlock`).
+    pub qlora_payload_only: bool,
+    /// v1.0.2 activation checkpointing.
+    pub gradient_checkpointing: bool,
 }
 
 impl GptBlock {
@@ -113,6 +117,8 @@ impl GptBlock {
             lora: Vec::new(),
             qlora: Vec::new(),
             qlora_dq: Vec::new(),
+            qlora_payload_only: false,
+            gradient_checkpointing: false,
         })
     }
 
@@ -123,6 +129,13 @@ impl GptBlock {
 
     /// Forward over activations `x` `[batch, seq, hidden]`.
     pub fn forward(&self, x: &Var) -> Result<Var> {
+        self.forward_with(x, None)
+    }
+
+    /// Forward with an optional additive attention mask (v1.0.2 padding /
+    /// packed-sequence support). GPT-2 uses learned positions, so
+    /// per-batch position ids are not applicable here.
+    pub fn forward_with(&self, x: &Var, mask: Option<&Tensor>) -> Result<Var> {
         let dims = x.dims();
         if x.data().shape().rank() != 3 || dims[2] != self.cfg.hidden_size {
             return Err(Error::ShapeMismatch {
@@ -135,59 +148,106 @@ impl GptBlock {
                 context: "GptBlock::forward expects [batch, seq, hidden]".into(),
             });
         }
+        let attn_out = if self.gradient_checkpointing {
+            let blk = self.clone();
+            let mask = mask.cloned();
+            t4_autograd::checkpoint_always(move |x| blk.attention_out(x, mask.as_ref()), x)?
+        } else {
+            self.attention_out(x, mask)?
+        };
+        let h = aops::add(x, &attn_out)?;
+        let ff = if self.gradient_checkpointing {
+            let blk = self.clone();
+            t4_autograd::checkpoint_always(move |x| blk.ffn_out(x), &h)?
+        } else {
+            self.ffn_out(&h)?
+        };
+        aops::add(&h, &ff)
+    }
+
+    /// Attention sublayer output (pre-residual).
+    fn attention_out(&self, x: &Var, mask: Option<&Tensor>) -> Result<Var> {
+        let dims = x.dims();
         let (b, s, d) = (dims[0], dims[1], dims[2]);
         let heads = self.cfg.num_attention_heads;
         let hd = self.cfg.head_dim();
-        let eps = self.ln_eps();
-
-        // ---- attention sublayer (2-D matmuls over the flattened batch) ----
         let flat_n = b * s;
-        let a = ann::layer_norm(x, &self.ln_1_w, &self.ln_1_b, eps)?;
+        let a = ann::layer_norm(x, &self.ln_1_w, &self.ln_1_b, self.ln_eps())?;
         let a_flat = aops::reshape(&a, vec![flat_n, d])?;
+        let q = |target: &str| {
+            if self.qlora_payload_only {
+                self.quantized_of(target)
+            } else {
+                None
+            }
+        };
         let qkv = crate::lora::gpt_linear(
             &a_flat,
             &self.c_attn_w,
             &self.c_attn_b,
             self.lora_of("attn.c_attn"),
-        )?; // [N, 3D]
-        let q = aops::narrow(&qkv, 1, 0, d)?; // [N, D]
-        let k = aops::narrow(&qkv, 1, d, d)?;
-        let v = aops::narrow(&qkv, 1, 2 * d, d)?;
-        let q = aops::permute(&aops::reshape(&q, vec![b, s, heads, hd])?, vec![0, 2, 1, 3])?;
-        let k = aops::permute(&aops::reshape(&k, vec![b, s, heads, hd])?, vec![0, 2, 1, 3])?;
-        let v = aops::permute(&aops::reshape(&v, vec![b, s, heads, hd])?, vec![0, 2, 1, 3])?;
-        let attn = ann::attention(&q, &k, &v, true)?; // [B, H, S, Dh]
+            q("attn.c_attn"),
+        )?;
+        let qv = aops::narrow(&qkv, 1, 0, d)?;
+        let kv = aops::narrow(&qkv, 1, d, d)?;
+        let vv = aops::narrow(&qkv, 1, 2 * d, d)?;
+        let qv = aops::permute(
+            &aops::reshape(&qv, vec![b, s, heads, hd])?,
+            vec![0, 2, 1, 3],
+        )?;
+        let kv = aops::permute(
+            &aops::reshape(&kv, vec![b, s, heads, hd])?,
+            vec![0, 2, 1, 3],
+        )?;
+        let vv = aops::permute(
+            &aops::reshape(&vv, vec![b, s, heads, hd])?,
+            vec![0, 2, 1, 3],
+        )?;
+        let attn = ann::attention_with_mask(&qv, &kv, &vv, mask, true)?;
         let attn_seq = aops::permute(
             &aops::reshape(&attn, vec![b, heads, s, hd])?,
             vec![0, 2, 1, 3],
-        )?; // [B, S, H*Dh]
+        )?;
         let attn_out = crate::lora::gpt_linear(
             &aops::reshape(&attn_seq, vec![flat_n, d])?,
             &self.c_proj_w,
             &self.c_proj_b,
             self.lora_of("attn.c_proj"),
-        )?; // [N, D]
-        let attn_out = aops::reshape(&attn_out, vec![b, s, d])?;
-        let h = aops::add(x, &attn_out)?; // residual 1
+            q("attn.c_proj"),
+        )?;
+        aops::reshape(&attn_out, vec![b, s, d])
+    }
 
-        // ---- gelu_new MLP sublayer ----
-        let m = ann::layer_norm(&h, &self.ln_2_w, &self.ln_2_b, eps)?;
+    /// Feed-forward sublayer output (pre-residual).
+    fn ffn_out(&self, h: &Var) -> Result<Var> {
+        let dims = h.dims();
+        let (b, s, d) = (dims[0], dims[1], dims[2]);
+        let flat_n = b * s;
+        let m = ann::layer_norm(h, &self.ln_2_w, &self.ln_2_b, self.ln_eps())?;
         let m_flat = aops::reshape(&m, vec![flat_n, d])?;
+        let q = |target: &str| {
+            if self.qlora_payload_only {
+                self.quantized_of(target)
+            } else {
+                None
+            }
+        };
         let fc = crate::lora::gpt_linear(
             &m_flat,
             &self.c_fc_w,
             &self.c_fc_b,
             self.lora_of("mlp.c_fc"),
-        )?; // [N, I]
+            q("mlp.c_fc"),
+        )?;
         let act = ann::gelu_new(&fc)?;
         let mo = crate::lora::gpt_linear(
             &act,
             &self.mlp_c_proj_w,
             &self.mlp_c_proj_b,
             self.lora_of("mlp.c_proj"),
-        )?; // [N, D]
-        let mo = aops::reshape(&mo, vec![b, s, d])?;
-        aops::add(&h, &mo) // residual 2
+            q("mlp.c_proj"),
+        )?;
+        aops::reshape(&mo, vec![b, s, d])
     }
 
     /// Name → var pairs in HF GPT-2 naming (`ln_1`, `attn.c_attn`, ...).
@@ -289,11 +349,40 @@ impl GptCausalLM {
         &self.cfg
     }
 
+    /// Enable/disable activation checkpointing on every block.
+    pub fn set_gradient_checkpointing(&mut self, enabled: bool) {
+        for blk in &mut self.blocks {
+            blk.gradient_checkpointing = enabled;
+        }
+    }
+
+    /// Whether activation checkpointing is enabled.
+    pub fn gradient_checkpointing(&self) -> bool {
+        self.blocks
+            .first()
+            .map(|b| b.gradient_checkpointing)
+            .unwrap_or(false)
+    }
+
     /// Forward over `input_ids` `[batch, seq]` (integer dtype) → logits
     /// `[batch, seq, vocab]`.
     pub fn forward(&self, input_ids: &Tensor) -> Result<Var> {
+        self.forward_with(input_ids, None, None)
+    }
+
+    /// Forward with an additive attention mask. GPT-2 uses learned
+    /// positions, so `position_ids` (if given) must be the default
+    /// `0..seq` on every row; packed conversations that reset positions
+    /// are not representable in this family and error honestly.
+    pub fn forward_with(
+        &self,
+        input_ids: &Tensor,
+        mask: Option<&Tensor>,
+        position_ids: Option<&Tensor>,
+    ) -> Result<Var> {
         let tok = self.token_embed(input_ids)?;
-        self.forward_from_embed(&tok)
+        let hn = self.trunk_with(&tok, mask, position_ids)?;
+        self.head(&hn)
     }
 
     /// Token embedding alone (Phase 10 seam — see
@@ -327,6 +416,16 @@ impl GptCausalLM {
     /// The trunk (Phase 10 seam — see [`crate::CausalLM::trunk`]):
     /// `h [B,S,H]` (+ learned positions `wpe[0..S]`) → blocks → `ln_f`.
     pub fn trunk(&self, h: &Var) -> Result<Var> {
+        self.trunk_with(h, None, None)
+    }
+
+    /// The trunk with an additive mask (see [`Self::forward_with`]).
+    pub fn trunk_with(
+        &self,
+        h: &Var,
+        mask: Option<&Tensor>,
+        position_ids: Option<&Tensor>,
+    ) -> Result<Var> {
         let dims = h.dims();
         if dims.len() != 3 || dims[2] != self.cfg.hidden_size {
             return Err(Error::ShapeMismatch {
@@ -340,6 +439,25 @@ impl GptCausalLM {
             });
         }
         let s = dims[1];
+        if let Some(p) = position_ids {
+            if p.dims().len() != 2 || p.dims()[0] != dims[0] || p.dims()[1] != s {
+                return Err(Error::ShapeMismatch {
+                    expected: vec![dims[0], s],
+                    actual: p.dims().to_vec(),
+                    context: "GPT-2 position_ids must be [batch, seq]".into(),
+                });
+            }
+            let v = p.to_f64s();
+            for (i, x) in v.iter().enumerate() {
+                if *x != (i % s) as f64 {
+                    return Err(Error::InvalidArgument(
+                        "GPT-2 uses learned positions and cannot reset position ids for \
+                         packed conversations; use padding (no position_ids) or a RoPE model"
+                            .into(),
+                    ));
+                }
+            }
+        }
         // x = h + wpe[0..s]  (learned positions over the full length)
         let positions = Tensor::from_f64s(
             (0..s).map(|p| p as f64).collect(),
@@ -349,7 +467,7 @@ impl GptCausalLM {
         let pos = ann::embedding(&positions, &self.wpe)?; // [S, D]
         let mut hh = aops::add(h, &pos)?; // broadcast [S,D] -> [B,S,D]
         for blk in &self.blocks {
-            hh = blk.forward(&hh)?;
+            hh = blk.forward_with(&hh, mask)?;
         }
         ann::layer_norm(
             &hh,

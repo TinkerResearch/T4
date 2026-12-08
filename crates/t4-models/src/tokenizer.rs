@@ -24,7 +24,12 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use std::path::Path;
+
 use t4_core::{Error, Result};
+
+use crate::chat_template::{ChatMessage, ChatTemplate, TemplateSpecialTokens};
+use crate::tokenizer_config::TokenizerConfig;
 
 /// One `added_tokens` entry of `tokenizer.json`.
 #[derive(Debug, Clone)]
@@ -47,6 +52,9 @@ pub struct Tokenizer {
     add_prefix_space: bool,
     /// byte → byte-level unicode char (the GPT-2 `bytes_to_unicode` table).
     byte_char: Vec<char>,
+    /// The sibling tokenizer configuration files (`tokenizer_config.json`,
+    /// `special_tokens_map.json`, `added_tokens.json`), v1.0.2.
+    config: TokenizerConfig,
 }
 
 // ---------------------------------------------------------------------------
@@ -209,6 +217,30 @@ enum Segment {
     Added(i64),
 }
 
+/// A tokenized conversation with per-position training labels.
+///
+/// `labels[i]` is the token to predict at position `i` (the trainer shifts
+/// by one); `-100` is the documented ignore index for positions that must
+/// not contribute to the loss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenizedChat {
+    pub input_ids: Vec<i64>,
+    pub labels: Vec<i64>,
+}
+
+/// The ignore index used by the supervised trainer (the reference
+/// convention: a label no vocabulary ever contains).
+pub const IGNORE_INDEX: i64 = -100;
+
+/// Built-in ChatML template (Qwen2 / many instruct models).
+pub const CHATML_TEMPLATE: &str = "{% for message in messages %}{{ '<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}";
+
+/// Built-in Llama-3 template.
+pub const LLAMA3_TEMPLATE: &str = "{{ bos_token }}{% for message in messages %}{{ '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] + '<|eot_id|>' }}{% endfor %}{% if add_generation_prompt %}{{ '<|start_header_id|>assistant<|end_header_id|>\n\n' }}{% endif %}";
+
+/// Built-in Mistral instruction template.
+pub const MISTRAL_TEMPLATE: &str = "{{ bos_token }}{% for message in messages %}{% if message['role'] == 'user' %}{{ '[INST] ' + message['content'] + ' [/INST]' }}{% elif message['role'] == 'assistant' %}{{ ' ' + message['content'] + ' ' + eos_token }}{% endif %}{% endfor %}";
+
 impl Tokenizer {
     /// Parse a `tokenizer.json` string (the HF `tokenizers` format).
     pub fn from_hf_json(json: &str) -> Result<Tokenizer> {
@@ -349,6 +381,268 @@ impl Tokenizer {
             merges,
             add_prefix_space,
             byte_char: bytes_to_unicode(),
+            config: TokenizerConfig::default(),
+        })
+    }
+
+    /// Load the tokenizer **and** its sibling configuration files from a
+    /// model directory: `tokenizer.json` (required), then
+    /// `tokenizer_config.json`, `special_tokens_map.json`,
+    /// `added_tokens.json` and `chat_template.jinja` (all optional).
+    pub fn from_model_dir(dir: &Path) -> Result<Tokenizer> {
+        let path = dir.join("tokenizer.json");
+        if !path.is_file() {
+            return Err(Error::Io(format!(
+                "{}: model directory has no tokenizer.json",
+                path.display()
+            )));
+        }
+        let mut tok = Self::from_file(&path.to_string_lossy())?;
+        let cfg = TokenizerConfig::from_dir(dir)?;
+        // Special tokens declared only in the config (some exporters omit
+        // them from tokenizer.json) are appended to the added-token table.
+        for (content, id) in &cfg.extra_special_tokens {
+            if *id == 0 || tok.token_id_any(content).is_some() {
+                continue;
+            }
+            tok.added.push(AddedToken {
+                id: *id,
+                content: content.clone(),
+                special: true,
+            });
+            tok.id_to_token.insert(*id, content.clone());
+        }
+        tok.config = cfg;
+        Ok(tok)
+    }
+
+    /// The tokenizer-side configuration (special tokens, chat template).
+    pub fn config(&self) -> &TokenizerConfig {
+        &self.config
+    }
+
+    /// Look a token up in the base vocab **or** the added-token table.
+    pub fn token_id_any(&self, token: &str) -> Option<i64> {
+        self.vocab
+            .get(token)
+            .copied()
+            .or_else(|| self.added.iter().find(|a| a.content == token).map(|a| a.id))
+    }
+
+    /// The configured `bos_token`, if any.
+    pub fn bos_token(&self) -> Option<&str> {
+        self.config.bos_token.as_deref()
+    }
+
+    /// The configured `eos_token`, if any.
+    pub fn eos_token(&self) -> Option<&str> {
+        self.config.eos_token.as_deref()
+    }
+
+    /// The configured `pad_token`, if any.
+    pub fn pad_token(&self) -> Option<&str> {
+        self.config.pad_token.as_deref()
+    }
+
+    /// The configured `unk_token`, if any.
+    pub fn unk_token(&self) -> Option<&str> {
+        self.config.unk_token.as_deref()
+    }
+
+    /// `bos_token`'s id (base vocab or added token).
+    pub fn bos_token_id(&self) -> Option<i64> {
+        self.config
+            .bos_token
+            .as_deref()
+            .and_then(|t| self.token_id_any(t))
+    }
+
+    /// `eos_token`'s id.
+    pub fn eos_token_id(&self) -> Option<i64> {
+        self.config
+            .eos_token
+            .as_deref()
+            .and_then(|t| self.token_id_any(t))
+    }
+
+    /// `pad_token`'s id.
+    pub fn pad_token_id(&self) -> Option<i64> {
+        self.config
+            .pad_token
+            .as_deref()
+            .and_then(|t| self.token_id_any(t))
+    }
+
+    /// `unk_token`'s id.
+    pub fn unk_token_id(&self) -> Option<i64> {
+        self.config
+            .unk_token
+            .as_deref()
+            .and_then(|t| self.token_id_any(t))
+    }
+
+    /// Every special token and its id (added-token table + configured).
+    pub fn special_tokens_map(&self) -> std::collections::BTreeMap<String, i64> {
+        let mut out = std::collections::BTreeMap::new();
+        for a in self.added.iter().filter(|a| a.special) {
+            out.insert(a.content.clone(), a.id);
+        }
+        for (t, id) in [
+            (self.config.bos_token.as_deref(), self.bos_token_id()),
+            (self.config.eos_token.as_deref(), self.eos_token_id()),
+            (self.config.pad_token.as_deref(), self.pad_token_id()),
+            (self.config.unk_token.as_deref(), self.unk_token_id()),
+        ] {
+            if let (Some(t), Some(id)) = (t, id) {
+                out.insert(t.to_string(), id);
+            }
+        }
+        out
+    }
+
+    /// The model's chat template source, if the checkpoint ships one.
+    pub fn chat_template(&self) -> Option<&str> {
+        self.config.chat_template.as_deref()
+    }
+
+    /// Encode with optional BOS/EOS wrapping (the HF `add_special_tokens`
+    /// semantics for the byte-level BPE family).
+    pub fn encode_special(&self, text: &str, add_bos: bool, add_eos: bool) -> Result<Vec<i64>> {
+        let mut ids = self.encode(text)?;
+        if add_bos {
+            if let Some(b) = self.bos_token_id() {
+                ids.insert(0, b);
+            }
+        }
+        if add_eos {
+            if let Some(e) = self.eos_token_id() {
+                ids.push(e);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// The chat template this tokenizer will use: the checkpoint's own
+    /// template when present, else a built-in matching the vocab's special
+    /// tokens (ChatML / Llama-3 / Mistral), else ChatML.
+    pub fn effective_chat_template(&self) -> Result<ChatTemplate> {
+        if let Some(src) = self.chat_template() {
+            return ChatTemplate::new(src);
+        }
+        let src = if self.token_id_any("<|im_start|>").is_some() {
+            CHATML_TEMPLATE
+        } else if self.token_id_any("<|start_header_id|>").is_some() {
+            LLAMA3_TEMPLATE
+        } else if self.token_id_any("[INST]").is_some() {
+            MISTRAL_TEMPLATE
+        } else {
+            CHATML_TEMPLATE
+        };
+        ChatTemplate::new(src)
+    }
+
+    fn template_special(&self) -> TemplateSpecialTokens {
+        TemplateSpecialTokens {
+            bos: self.config.bos_token.clone(),
+            eos: self.config.eos_token.clone(),
+            pad: self.config.pad_token.clone(),
+            unk: self.config.unk_token.clone(),
+        }
+    }
+
+    /// Render a conversation through the model's chat template (or the
+    /// built-in fallback) to a single prompt string.
+    pub fn apply_chat_template(
+        &self,
+        messages: &[ChatMessage],
+        add_generation_prompt: bool,
+    ) -> Result<String> {
+        let template = self.effective_chat_template()?;
+        template.render(messages, add_generation_prompt, &self.template_special())
+    }
+
+    /// Tokenize a conversation for supervised fine-tuning.
+    ///
+    /// The conversation is rendered **incrementally** (message `i` is the
+    /// suffix the template adds after messages `0..i`), so every token is
+    /// attributable to exactly one message. With `assistant_only = true`
+    /// every token outside an assistant message gets the ignore label
+    /// `-100`; with `false` all tokens are training positions. `train_on_eos`
+    /// appends the EOS id to an assistant turn when the template itself
+    /// did not emit it, so the model learns where to stop.
+    pub fn encode_chat(
+        &self,
+        messages: &[ChatMessage],
+        max_len: usize,
+        assistant_only: bool,
+        train_on_eos: bool,
+    ) -> Result<TokenizedChat> {
+        if messages.is_empty() {
+            return Err(Error::InvalidArgument(
+                "encode_chat: conversation has no messages".into(),
+            ));
+        }
+        if max_len < 2 {
+            return Err(Error::InvalidArgument(format!(
+                "encode_chat: max_len must be >= 2 (got {max_len})"
+            )));
+        }
+        let template = self.effective_chat_template()?;
+        let special = self.template_special();
+        let mut ids: Vec<i64> = Vec::new();
+        let mut labels: Vec<i64> = Vec::new();
+        let mut prev = String::new();
+        for (i, m) in messages.iter().enumerate() {
+            let cur = template.render(&messages[..=i], false, &special)?;
+            let delta = cur.strip_prefix(prev.as_str()).ok_or_else(|| {
+                Error::InvalidArgument(
+                    "encode_chat: the chat template changed earlier text while appending a                      message (non-monotonic template); cannot attribute tokens to messages"
+                        .into(),
+                )
+            })?;
+            let piece = self.encode(delta)?;
+            let is_assistant = m.role == "assistant";
+            for id in piece {
+                ids.push(id);
+                labels.push(if assistant_only && !is_assistant {
+                    -100
+                } else {
+                    id
+                });
+            }
+            if assistant_only && train_on_eos && is_assistant {
+                let has_eos = self
+                    .config
+                    .eos_token
+                    .as_deref()
+                    .map(|e| delta.contains(e))
+                    .unwrap_or(false);
+                if !has_eos {
+                    if let Some(eos) = self.eos_token_id() {
+                        ids.push(eos);
+                        labels.push(eos);
+                    }
+                }
+            }
+            prev = cur;
+        }
+        if ids.len() > max_len {
+            ids.truncate(max_len);
+            labels.truncate(max_len);
+        }
+        if assistant_only && !labels.iter().any(|&l| l != -100) {
+            return Err(Error::InvalidArgument(
+                "encode_chat: no assistant tokens survive truncation — the conversation has                  no trainable target (shorten earlier turns or raise max_seq_length)"
+                    .into(),
+            ));
+        }
+        if !assistant_only {
+            // The trainer shifts labels; every position is a target.
+            labels.copy_from_slice(&ids);
+        }
+        Ok(TokenizedChat {
+            input_ids: ids,
+            labels,
         })
     }
 

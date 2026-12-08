@@ -27,12 +27,14 @@ pub mod capability;
 pub mod context;
 pub mod device;
 pub mod driver;
+pub mod stream;
 
-pub use buffer::{CudaBuffer, PinnedBuffer};
+pub use buffer::{memory_stats, reset_memory_stats, CudaBuffer, MemoryStats, PinnedBuffer};
 pub use capability::Capability;
 pub use context::CudaContext;
 pub use device::{cuda_available, device_count, enumerate_devices, CudaDeviceInfo};
-pub use driver::driver_available;
+pub use driver::{driver_available, synchronize_current};
+pub use stream::{CudaEvent, CudaStream};
 
 /// True when a usable CUDA driver plus at least one device is present.
 pub fn is_gpu_available() -> bool {

@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use t4_autograd::nn::causal_lm_loss;
+use t4_autograd::nn::{causal_lm_loss, causal_lm_loss_masked};
 use t4_autograd::ops::div_scalar;
 use t4_autograd::{clip_grad_norm, Var};
 use t4_core::{Error, Result};
@@ -58,6 +58,12 @@ use t4_models::qlora::QuantConfig;
 use t4_models::{CausalLM, QUANT_CONFIG_FILE};
 use t4_optim::{AdamLike, AdamW, AdamW8Bit};
 use t4_tensor::Tensor;
+
+mod checkpoint;
+pub use checkpoint::{
+    atomic_write_dir, latest_valid_checkpoint, validate_checkpoint, write_manifest, CheckpointInfo,
+    CheckpointManifest, CHECKPOINT_FORMAT_VERSION,
+};
 
 /// Which training mode to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +124,12 @@ fn default_adam_eps() -> f64 {
 fn default_weight_decay() -> f64 {
     0.01
 }
+fn default_ignore_index() -> i64 {
+    -100
+}
+fn default_true() -> bool {
+    true
+}
 
 /// Mirrors the Python `Trainer(...)` constructor (field names follow the
 /// reference trainer; the AdamW hyperparameters carry serde defaults so
@@ -155,6 +167,32 @@ pub struct TrainerConfig {
     pub adam_eps: f64,
     #[serde(default = "default_weight_decay")]
     pub weight_decay: f64,
+    /// v1.0.2: compute the loss only over assistant tokens (labels
+    /// `-100` elsewhere). Requires supervised batches with labels.
+    #[serde(default)]
+    pub assistant_only_loss: bool,
+    /// v1.0.2: recompute block activations in backward (memory for
+    /// compute). Set on the model before the loop when true.
+    #[serde(default)]
+    pub gradient_checkpointing: bool,
+    /// v1.0.2: run the eval set every N optimizer steps.
+    #[serde(default)]
+    pub eval_every_steps: Option<usize>,
+    /// v1.0.2: stop after N consecutive evaluations without improvement.
+    #[serde(default)]
+    pub early_stopping_patience: Option<usize>,
+    /// The label value ignored by the loss (the reference convention).
+    #[serde(default = "default_ignore_index")]
+    pub ignore_index: i64,
+    /// v1.0.2: append EOS to assistant turns whose template omitted it.
+    #[serde(default = "default_true")]
+    pub train_on_eos: bool,
+    /// v1.0.2: maximum sequence length used by the data pipeline.
+    #[serde(default)]
+    pub max_seq_length: Option<usize>,
+    /// Keep at most N checkpoints (0/None = all); oldest are pruned.
+    #[serde(default)]
+    pub save_total_limit: Option<usize>,
 }
 
 impl Default for TrainerConfig {
@@ -177,7 +215,60 @@ impl Default for TrainerConfig {
             adam_beta2: 0.999,
             adam_eps: 1e-8,
             weight_decay: 0.01,
+            assistant_only_loss: false,
+            gradient_checkpointing: false,
+            eval_every_steps: None,
+            early_stopping_patience: None,
+            ignore_index: -100,
+            train_on_eos: true,
+            max_seq_length: None,
+            save_total_limit: None,
         }
+    }
+}
+
+impl TrainerConfig {
+    /// A stable fingerprint of every field that changes the mathematics of
+    /// training (mode, batch/accum, LR/schedule, optimizer
+    /// hyperparameters, masking). Resume validates this so a checkpoint
+    /// cannot be silently continued with an incompatible configuration.
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "mode={:?};batch={};accum={};lr={};schedule={:?};warmup={};opt={:?};b1={};b2={};\
+             eps={};wd={};assistant_only={};ignore={};seq={:?};grad_ckpt={};eos={}",
+            self.mode,
+            self.batch_size,
+            self.gradient_accumulation,
+            self.learning_rate,
+            self.schedule,
+            self.warmup_steps,
+            self.optimizer,
+            self.adam_beta1,
+            self.adam_beta2,
+            self.adam_eps,
+            self.weight_decay,
+            self.assistant_only_loss,
+            self.ignore_index,
+            self.max_seq_length,
+            self.gradient_checkpointing,
+            self.train_on_eos
+        )
+    }
+
+    /// Refuse a resume whose math-critical configuration differs from the
+    /// checkpoint's. Data length/epochs/max_steps may change (that is the
+    /// point of extending a run).
+    pub fn validate_resume(&self, saved: &TrainerConfig) -> Result<()> {
+        if self.fingerprint() != saved.fingerprint() {
+            return Err(Error::InvalidArgument(format!(
+                "resume configuration differs from the checkpoint:\n  checkpoint: {}\n  current:   {}\n\
+                 mode, batch_size, gradient_accumulation, learning_rate, schedule, optimizer, \
+                 masking and max_seq_length must match; epochs/max_steps may change",
+                saved.fingerprint(),
+                self.fingerprint()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -196,6 +287,20 @@ pub struct TrainerState {
     pub epoch_losses: Vec<f64>,
     /// The config the run started with (informational on restore).
     pub config: TrainerConfig,
+    /// Validation losses carried across resume (v1.0.2).
+    #[serde(default)]
+    pub eval_losses: Vec<(usize, f64)>,
+    /// Micro-batches accumulated but not yet stepped when the checkpoint
+    /// was written (always 0 at a step-boundary checkpoint; recorded so a
+    /// future mid-window checkpoint can be honest about the lost window).
+    #[serde(default)]
+    pub pending_micro: usize,
+    /// Dataset walk position: epoch index of the next micro-batch.
+    #[serde(default)]
+    pub dataset_epoch: usize,
+    /// Dataset walk position: batch index within the epoch.
+    #[serde(default)]
+    pub dataset_batch_index: usize,
 }
 
 /// What one `Trainer::train` call did.
@@ -216,6 +321,34 @@ pub struct TrainingRun {
     /// True when a progress callback asked the loop to stop early (the
     /// weights and the final checkpoint are still saved).
     pub cancelled: bool,
+    /// Validation losses at the steps they were measured (v1.0.2).
+    pub eval_losses: Vec<(usize, f64)>,
+    /// Throughput/memory metrics of the run (v1.0.2).
+    pub metrics: TrainingMetrics,
+}
+
+/// Throughput and memory metrics of a training run (v1.0.2).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrainingMetrics {
+    /// Real (non-padding) tokens processed.
+    pub tokens_processed: usize,
+    /// Wall-clock seconds of the training call.
+    pub elapsed_secs: f64,
+    /// Optimizer steps taken in this call.
+    pub steps_done: usize,
+    /// Micro-batches consumed in this call.
+    pub micro_batches: usize,
+    /// Peak process resident memory in bytes (Linux `/proc`; `None` on
+    /// platforms without an equivalent counter).
+    pub peak_memory_bytes: Option<u64>,
+    /// Average real tokens per second.
+    pub avg_tokens_per_sec: f64,
+    /// Average optimizer steps per second.
+    pub avg_steps_per_sec: f64,
+    /// Gradient norm before the last optimizer step.
+    pub final_grad_norm: Option<f64>,
+    /// Validation losses in measurement order.
+    pub eval_losses: Vec<(usize, f64)>,
 }
 
 /// Live progress emitted by [`Trainer::train_with_callback`], once per
@@ -238,6 +371,16 @@ pub struct TrainProgress {
     pub loss: f64,
     /// Wall-clock seconds since the training call started.
     pub elapsed_secs: f64,
+    /// Learning rate used for the next optimizer step.
+    pub lr: f64,
+    /// Gradient norm of the last optimizer step (None before the first).
+    pub grad_norm: Option<f64>,
+    /// Real tokens per second since the call started.
+    pub tokens_per_sec: f64,
+    /// Optimizer steps per second since the call started.
+    pub steps_per_sec: f64,
+    /// Process resident memory (Linux; None elsewhere).
+    pub memory_bytes: Option<u64>,
 }
 
 /// What the training loop should do after a progress callback returns.
@@ -251,6 +394,118 @@ impl TrainingRun {
     /// The most recent micro-batch loss.
     pub fn last_loss(&self) -> f64 {
         *self.micro_losses.last().unwrap_or(&f64::NAN)
+    }
+}
+
+/// One supervised training batch (v1.0.2).
+///
+/// `input_ids` is `[batch, seq]`; `labels` carries the next-token target
+/// per position with `ignore_index` (-100) where the loss must not look.
+/// `attention_mask` (`1` = real, `0` = padding), `position_ids` (per-row
+/// positions, restarting at packed boundaries) and `segment_ids` (which
+/// packed sample a position belongs to) are optional; when present the
+/// trainer builds the additive block-diagonal causal mask.
+#[derive(Debug, Clone)]
+pub struct TrainingBatch {
+    pub input_ids: Tensor,
+    pub labels: Option<Tensor>,
+    pub attention_mask: Option<Tensor>,
+    pub position_ids: Option<Tensor>,
+    pub segment_ids: Option<Tensor>,
+}
+
+impl TrainingBatch {
+    /// A plain next-token batch (labels = inputs; no padding).
+    pub fn from_ids(input_ids: Tensor) -> TrainingBatch {
+        TrainingBatch {
+            input_ids,
+            labels: None,
+            attention_mask: None,
+            position_ids: None,
+            segment_ids: None,
+        }
+    }
+
+    /// From the data engine's padded batch.
+    pub fn from_supervised(b: &t4_data::SupervisedBatch) -> TrainingBatch {
+        TrainingBatch {
+            input_ids: b.input_ids.clone(),
+            labels: Some(b.labels.clone()),
+            attention_mask: Some(b.attention_mask.clone()),
+            position_ids: Some(b.position_ids.clone()),
+            segment_ids: Some(b.segment_ids.clone()),
+        }
+    }
+
+    /// `[batch, seq]`.
+    pub fn dims(&self) -> Vec<usize> {
+        self.input_ids.dims().to_vec()
+    }
+
+    /// The additive `[B,1,S,S]` mask implied by padding and segments.
+    pub fn additive_mask(&self) -> Result<Option<Tensor>> {
+        if self.attention_mask.is_none() && self.segment_ids.is_none() {
+            return Ok(None);
+        }
+        let am = match &self.attention_mask {
+            Some(a) => a.clone(),
+            None => Tensor::ones(self.input_ids.shape().clone(), t4_core::DType::I64)?,
+        };
+        Ok(Some(t4_data::build_attention_mask(
+            &am,
+            self.segment_ids.as_ref(),
+            true,
+        )?))
+    }
+
+    /// Number of real (non-padding) tokens.
+    pub fn token_count(&self) -> usize {
+        match &self.attention_mask {
+            Some(m) => m.to_f64s().iter().filter(|&&v| v > 0.5).count(),
+            None => self.input_ids.numel(),
+        }
+    }
+
+    /// Forward + masked causal-LM loss for this batch.
+    pub fn loss(&self, model: &CausalLM, ignore_index: i64) -> Result<(Var, usize)> {
+        let mask = self.additive_mask()?;
+        let logits = model.forward_with_options(
+            &self.input_ids,
+            mask.as_ref(),
+            self.position_ids.as_ref(),
+        )?;
+        let loss = match &self.labels {
+            Some(labels) => causal_lm_loss_masked(&logits, labels, ignore_index)?,
+            None => causal_lm_loss(&logits, &self.input_ids)?,
+        };
+        Ok((loss, self.token_count()))
+    }
+}
+
+/// The two batch streams the generic loop drives (v1.0.2).
+enum BatchSource<'a> {
+    Ids(&'a [Tensor]),
+    Supervised(&'a [TrainingBatch]),
+}
+
+impl<'a> BatchSource<'a> {
+    fn len(&self) -> usize {
+        match self {
+            BatchSource::Ids(b) => b.len(),
+            BatchSource::Supervised(b) => b.len(),
+        }
+    }
+
+    fn loss(&self, model: &CausalLM, idx: usize, ignore_index: i64) -> Result<(Var, usize)> {
+        match self {
+            BatchSource::Ids(b) => {
+                let ids = &b[idx];
+                let logits = model.forward(ids)?;
+                let loss = causal_lm_loss(&logits, ids)?;
+                Ok((loss, ids.numel()))
+            }
+            BatchSource::Supervised(b) => b[idx].loss(model, ignore_index),
+        }
     }
 }
 
@@ -311,6 +566,20 @@ impl Trainer {
                 c.weight_decay
             )));
         }
+        if let Some(p) = c.early_stopping_patience {
+            if p == 0 {
+                return Err(Error::InvalidArgument(
+                    "early_stopping_patience must be >= 1 (or null)".into(),
+                ));
+            }
+        }
+        if let Some(e) = c.eval_every_steps {
+            if e == 0 {
+                return Err(Error::InvalidArgument(
+                    "eval_every_steps must be >= 1 (or null)".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -344,14 +613,19 @@ impl Trainer {
         // The optimizer is chosen by config (Phase 7): the whole loop is
         // generic over the Adam-family surface.
         match self.config.optimizer {
-            OptimizerKind::AdamW => {
-                self.train_with::<AdamW>(model, batches, out_dir, adapter_mode, None, &mut |_| {
-                    TrainControl::Continue
-                })
-            }
+            OptimizerKind::AdamW => self.train_with::<AdamW>(
+                model,
+                BatchSource::Ids(batches),
+                None,
+                out_dir,
+                adapter_mode,
+                None,
+                &mut |_| TrainControl::Continue,
+            ),
             OptimizerKind::AdamW8Bit => self.train_with::<AdamW8Bit>(
                 model,
-                batches,
+                BatchSource::Ids(batches),
+                None,
                 out_dir,
                 adapter_mode,
                 None,
@@ -382,7 +656,8 @@ impl Trainer {
         match self.config.optimizer {
             OptimizerKind::AdamW => self.train_with::<AdamW>(
                 model,
-                batches,
+                BatchSource::Ids(batches),
+                None,
                 out_dir,
                 adapter_mode,
                 None,
@@ -390,13 +665,166 @@ impl Trainer {
             ),
             OptimizerKind::AdamW8Bit => self.train_with::<AdamW8Bit>(
                 model,
-                batches,
+                BatchSource::Ids(batches),
+                None,
                 out_dir,
                 adapter_mode,
                 None,
                 &mut on_progress,
             ),
         }
+    }
+
+    /// v1.0.2 supervised training: batches carry `input_ids`, `labels`
+    /// (with the ignore index) and optional padding/segment metadata.
+    /// Assistant-only loss, packed conversations and activation
+    /// checkpointing all enter here.
+    pub fn train_supervised(
+        &self,
+        model: &mut CausalLM,
+        batches: &[TrainingBatch],
+        out_dir: Option<&str>,
+    ) -> Result<TrainingRun> {
+        self.train_supervised_with_eval(model, batches, &[], out_dir, &mut |_| {
+            TrainControl::Continue
+        })
+    }
+
+    /// Like [`Trainer::train_supervised`], with a progress callback and an
+    /// optional eval set (run every `eval_every_steps`, feeding early
+    /// stopping when configured).
+    pub fn train_supervised_with_eval(
+        &self,
+        model: &mut CausalLM,
+        batches: &[TrainingBatch],
+        eval_batches: &[TrainingBatch],
+        out_dir: Option<&str>,
+        on_progress: &mut dyn FnMut(&TrainProgress) -> TrainControl,
+    ) -> Result<TrainingRun> {
+        self.validate()?;
+        self.validate_supervised(batches, true)?;
+        if !eval_batches.is_empty() {
+            self.validate_supervised(eval_batches, false)?;
+        }
+        let adapter_mode = self.validate_mode(model)?;
+        let previous_checkpointing = model.gradient_checkpointing();
+        model.set_gradient_checkpointing(self.config.gradient_checkpointing);
+        let result = match self.config.optimizer {
+            OptimizerKind::AdamW => self.train_with::<AdamW>(
+                model,
+                BatchSource::Supervised(batches),
+                if eval_batches.is_empty() {
+                    None
+                } else {
+                    Some(eval_batches)
+                },
+                out_dir,
+                adapter_mode,
+                None,
+                on_progress,
+            ),
+            OptimizerKind::AdamW8Bit => self.train_with::<AdamW8Bit>(
+                model,
+                BatchSource::Supervised(batches),
+                if eval_batches.is_empty() {
+                    None
+                } else {
+                    Some(eval_batches)
+                },
+                out_dir,
+                adapter_mode,
+                None,
+                on_progress,
+            ),
+        };
+        model.set_gradient_checkpointing(previous_checkpointing);
+        result
+    }
+
+    /// The supervised-batch guards: rectangular `[batch_size, seq]`,
+    /// matching label/mask/position/segment shapes, integer dtypes, and a
+    /// non-empty trainable target when the loss is masked.
+    fn validate_supervised(&self, batches: &[TrainingBatch], train: bool) -> Result<()> {
+        if batches.is_empty() {
+            return Err(Error::InvalidArgument(
+                "train_supervised: no batches — the data engine produced nothing".into(),
+            ));
+        }
+        let dims0 = batches[0].dims();
+        if dims0.len() != 2 {
+            return Err(Error::ShapeMismatch {
+                expected: vec![self.config.batch_size, 2],
+                actual: dims0.to_vec(),
+                context: "train_supervised: batches must be [batch, seq]".into(),
+            });
+        }
+        if dims0[1] < 2 {
+            return Err(Error::InvalidArgument(format!(
+                "train_supervised: seq {} has no next-token pair (needs >= 2)",
+                dims0[1]
+            )));
+        }
+        for (i, b) in batches.iter().enumerate() {
+            if b.dims() != dims0 {
+                return Err(Error::ShapeMismatch {
+                    expected: dims0.clone(),
+                    actual: b.dims(),
+                    context: format!("train_supervised: batch {i} shape differs from batch 0"),
+                });
+            }
+            if !b.input_ids.dtype().is_integer() {
+                return Err(Error::InvalidArgument(format!(
+                    "train_supervised: batch {i} input_ids must be integer, got {}",
+                    b.input_ids.dtype()
+                )));
+            }
+            for (name, t) in [
+                ("labels", &b.labels),
+                ("attention_mask", &b.attention_mask),
+                ("position_ids", &b.position_ids),
+                ("segment_ids", &b.segment_ids),
+            ] {
+                if let Some(t) = t {
+                    if t.dims() != dims0 {
+                        return Err(Error::ShapeMismatch {
+                            expected: dims0.clone(),
+                            actual: t.dims().to_vec(),
+                            context: format!("train_supervised: batch {i} {name} shape"),
+                        });
+                    }
+                    if !t.dtype().is_integer() {
+                        return Err(Error::InvalidArgument(format!(
+                            "train_supervised: batch {i} {name} must be integer, got {}",
+                            t.dtype()
+                        )));
+                    }
+                }
+            }
+            if self.config.assistant_only_loss && b.labels.is_none() {
+                return Err(Error::InvalidArgument(
+                    "assistant_only_loss requires batches with labels — use the \
+                     conversational data pipeline (t4_data::tokenize_conversations)"
+                        .into(),
+                ));
+            }
+            if train && self.config.assistant_only_loss {
+                let Some(labels) = b.labels.as_ref() else {
+                    continue;
+                };
+                if labels
+                    .to_f64s()
+                    .iter()
+                    .all(|&v| v == self.config.ignore_index as f64)
+                {
+                    return Err(Error::InvalidArgument(format!(
+                        "train_supervised: batch {i} has no trainable labels (every position is \
+                         the ignore index {ignore})",
+                        ignore = self.config.ignore_index
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// **Phase 9 — data-parallel training** over a process group
@@ -440,7 +868,8 @@ impl Trainer {
         match self.config.optimizer {
             OptimizerKind::AdamW => self.train_with::<AdamW>(
                 model,
-                batches,
+                BatchSource::Ids(batches),
+                None,
                 out_dir,
                 adapter_mode,
                 Some(group),
@@ -448,7 +877,8 @@ impl Trainer {
             ),
             OptimizerKind::AdamW8Bit => self.train_with::<AdamW8Bit>(
                 model,
-                batches,
+                BatchSource::Ids(batches),
+                None,
                 out_dir,
                 adapter_mode,
                 Some(group),
@@ -525,6 +955,14 @@ impl Trainer {
                             .into(),
                     ));
                 }
+                if model.has_qlora() {
+                    return Err(Error::InvalidArgument(
+                        "full-parameter mode over a quantized (QLoRA) base — the base is \
+                         frozen and possibly payload-only; use mode=qlora or reload the \
+                         un-quantized base"
+                            .into(),
+                    ));
+                }
             }
         }
         Ok(adapter_mode)
@@ -582,10 +1020,12 @@ impl Trainer {
     /// [`Trainer::train`] (single process) or
     /// [`Trainer::train_distributed`] (with a process group whose gradient
     /// sync runs at every optimizer-step boundary, before clipping).
+    #[allow(clippy::too_many_arguments)] // the generic loop's full state (stable internal surface)
     fn train_with<O: AdamLike>(
         &self,
         model: &CausalLM,
-        batches: &[Tensor],
+        src: BatchSource<'_>,
+        eval_batches: Option<&[TrainingBatch]>,
         out_dir: Option<&str>,
         adapter_mode: bool,
         sync: Option<&dyn GradientSyncer>,
@@ -610,8 +1050,9 @@ impl Trainer {
         let param_refs: Vec<&Var> = unique_params.iter().map(|(_, v)| v).collect();
 
         // ---- schedule + optimizer ---------------------------------------------
+        let n_batches = src.len();
         let accum = self.config.gradient_accumulation;
-        let steps_per_epoch = batches.len().div_ceil(accum); // epoch-end flush
+        let steps_per_epoch = n_batches.div_ceil(accum); // epoch-end flush
         let total_steps = self
             .config
             .max_steps
@@ -639,15 +1080,24 @@ impl Trainer {
             checkpoints: Vec::new(),
             resumed_from: None,
             cancelled: false,
+            eval_losses: Vec::new(),
+            metrics: TrainingMetrics::default(),
         };
         let started = std::time::Instant::now();
-        let total_micros = batches.len().saturating_mul(self.config.epochs);
+        let total_micros = n_batches.saturating_mul(self.config.epochs);
         let mut cancelled = false;
         let mut micro_total = 0usize;
         let mut step = 0usize;
+        let mut eval_losses: Vec<(usize, f64)> = Vec::new();
         if let Some(dir) = out_dir {
             if self.config.auto_recovery {
-                if let Some(ckpt) = latest_checkpoint(Path::new(dir)) {
+                let (ckpt, corrupt) = latest_valid_checkpoint(Path::new(dir));
+                if let Some(ckpt) = ckpt {
+                    // Refuse an incompatible resume before touching the
+                    // live weights (the config fingerprint covers every
+                    // math-critical field).
+                    let saved_cfg = checkpoint::read_checkpoint_config(&ckpt)?;
+                    self.config.validate_resume(&saved_cfg)?;
                     // A distributed run (world > 1) restores through the
                     // sharded format — every rank independently, from the
                     // same files, into identical state.
@@ -668,7 +1118,15 @@ impl Trainer {
                     step = state.step;
                     run.micro_losses = state.micro_losses.clone();
                     run.epoch_losses = state.epoch_losses.clone();
+                    eval_losses = state.eval_losses.clone();
                     run.resumed_from = Some(ckpt);
+                } else if !corrupt.is_empty() {
+                    return Err(Error::InvalidArgument(format!(
+                        "auto-recovery found checkpoint(s) under {} but none passed integrity \
+                         validation: {}",
+                        dir,
+                        corrupt.join(" | ")
+                    )));
                 }
             }
         }
@@ -676,12 +1134,17 @@ impl Trainer {
         let start_step = step;
         let mut checkpoints: Vec<PathBuf> = Vec::new();
         let mut last_saved_step: Option<usize> = None;
+        let mut tokens_processed = 0usize;
+        let mut last_grad_norm: Option<f64> = None;
+        let mut best_eval: Option<f64> = None;
+        let mut bad_evals = 0usize;
 
         // The optimizer update shared by window boundaries and epoch-end flushes.
         // With a group attached, the **gradient sync runs here** — after the
         // local window's accumulation, before clipping (so the clip sees the
         // global gradient) — and a barrier after the step keeps the ranks in
         // lockstep (a dead peer surfaces as a transport error, not a hang).
+        // Returns the pre-clip gradient norm (also the non-finite guard).
         fn do_step<O: AdamLike>(
             optimizer: &mut O,
             scheduler: &LrScheduler,
@@ -689,13 +1152,20 @@ impl Trainer {
             max_norm: Option<f64>,
             steps_done_before: usize,
             sync: Option<&dyn GradientSyncer>,
-        ) -> Result<()> {
+        ) -> Result<f64> {
             if let Some(s) = sync {
                 s.sync_gradients(refs)?;
             }
             optimizer.set_lr(scheduler.lr_for_update(steps_done_before + 1));
-            if let Some(mx) = max_norm {
-                clip_grad_norm(refs, mx)?;
+            // Compute the norm even when clipping is off: it is the
+            // non-finite-gradient detector and a reported metric.
+            let norm = clip_grad_norm(refs, max_norm.unwrap_or(f64::INFINITY))?;
+            if !norm.is_finite() {
+                return Err(Error::InvalidArgument(format!(
+                    "non-finite gradient norm ({norm}) at optimizer step {} — check the loss \
+                     scale, learning rate and input data",
+                    steps_done_before + 1
+                )));
             }
             optimizer.step(refs)?;
             for p in refs {
@@ -704,15 +1174,15 @@ impl Trainer {
             if let Some(s) = sync {
                 s.barrier()?;
             }
-            Ok(())
+            Ok(norm)
         }
 
         // The global walk position: micro `g` (0-indexed) is epoch
         // `g / per_epoch`, batch `g % per_epoch`. A resumed run continues
         // from exactly here — the same batches the uninterrupted run
         // would have seen next.
-        let start_epoch = start_micro / batches.len();
-        let start_idx = start_micro % batches.len();
+        let start_epoch = start_micro / n_batches.max(1);
+        let start_idx = start_micro % n_batches.max(1);
 
         'training: for epoch in start_epoch..self.config.epochs {
             // max_steps may already be satisfied by a resumed state.
@@ -723,16 +1193,30 @@ impl Trainer {
             }
             let from = if epoch == start_epoch { start_idx } else { 0 };
             let mut epoch_micros_here = 0usize;
-            for batch in batches.iter().skip(from) {
-                let logits = model.forward(batch)?;
-                let loss = causal_lm_loss(&logits, batch)?;
+            for idx in from..n_batches {
+                // Deterministic dropout: the same micro-batch index produces
+                // the same mask on resume, and a checkpointed recompute in
+                // backward sees the same seed (it runs before the next
+                // forward changes it).
+                t4_autograd::set_dropout_seed(self.config.seed.wrapping_add(micro_total as u64));
+                t4_autograd::set_dropout_active(true);
+                let (loss, tokens) = src.loss(model, idx, self.config.ignore_index)?;
                 let value = loss.data().item_f64()?;
+                if !value.is_finite() {
+                    return Err(Error::InvalidArgument(format!(
+                        "non-finite loss ({value}) at micro-batch {micro_total} — check the \
+                         input data, labels and learning rate"
+                    )));
+                }
                 let scaled = div_scalar(&loss, accum as f64)?;
                 scaled.backward()?;
+                t4_autograd::set_dropout_active(false);
                 run.micro_losses.push(value);
                 micro_total += 1;
                 epoch_micros_here += 1;
+                tokens_processed += tokens;
 
+                let elapsed = started.elapsed().as_secs_f64();
                 let progress = TrainProgress {
                     epoch: epoch + 1,
                     epochs: self.config.epochs,
@@ -741,44 +1225,72 @@ impl Trainer {
                     optimizer_step: step,
                     total_steps,
                     loss: value,
-                    elapsed_secs: started.elapsed().as_secs_f64(),
+                    lr: optimizer.lr(),
+                    grad_norm: last_grad_norm,
+                    tokens_per_sec: tokens_processed as f64 / elapsed.max(1e-9),
+                    steps_per_sec: step as f64 / elapsed.max(1e-9),
+                    memory_bytes: process_rss_bytes(),
+                    elapsed_secs: elapsed,
                 };
                 if on_progress(&progress) == TrainControl::Stop {
                     cancelled = true;
                     break 'training;
                 }
 
-                if micro_total % accum == 0 {
-                    do_step(
+                if micro_total.is_multiple_of(accum) {
+                    last_grad_norm = Some(do_step(
                         &mut optimizer,
                         &scheduler,
                         &param_refs,
                         self.config.max_grad_norm,
                         step,
                         sync,
-                    )?;
+                    )?);
                     step += 1;
                     if let Some(dir) = out_dir {
                         if let Some(every) = self.config.checkpoint_every_steps {
-                            if every > 0 && step % every == 0 {
+                            if every > 0 && step.is_multiple_of(every) {
                                 let state = self.state_for(
                                     step,
                                     micro_total,
                                     &run,
                                     optimizer.lr(),
-                                    batches.len(),
+                                    n_batches,
+                                    &eval_losses,
                                 );
-                                let dir = save_checkpoint_dir(Path::new(dir), step);
+                                let ckpt_dir = save_checkpoint_dir(Path::new(dir), step);
                                 self.save_checkpoint_for_mode(
                                     model,
                                     &optimizer,
                                     &state,
-                                    &dir,
+                                    &ckpt_dir,
                                     sync,
                                     adapter_mode,
                                 )?;
-                                checkpoints.push(dir);
+                                checkpoints.push(ckpt_dir);
                                 last_saved_step = Some(step);
+                                self.prune_checkpoints(Path::new(dir), &mut checkpoints)?;
+                            }
+                        }
+                    }
+                    // Evaluation + early stopping (v1.0.2).
+                    if let (Some(every), Some(eval_batches)) =
+                        (self.config.eval_every_steps, eval_batches)
+                    {
+                        if step.is_multiple_of(every) {
+                            let v = evaluate(model, eval_batches, self.config.ignore_index)?;
+                            eval_losses.push((step, v));
+                            let improved = best_eval.is_none_or(|b| v < b - 1e-12);
+                            if improved {
+                                best_eval = Some(v);
+                                bad_evals = 0;
+                            } else {
+                                bad_evals += 1;
+                                if let Some(p) = self.config.early_stopping_patience {
+                                    if bad_evals >= p {
+                                        break 'training;
+                                    }
+                                }
                             }
                         }
                     }
@@ -790,15 +1302,15 @@ impl Trainer {
                 }
             }
             // Epoch-end flush of a partial accumulation window.
-            if epoch_micros_here > 0 && micro_total % accum != 0 {
-                do_step(
+            if epoch_micros_here > 0 && !micro_total.is_multiple_of(accum) {
+                last_grad_norm = Some(do_step(
                     &mut optimizer,
                     &scheduler,
                     &param_refs,
                     self.config.max_grad_norm,
                     step,
                     sync,
-                )?;
+                )?);
                 step += 1;
                 if let Some(ms) = self.config.max_steps {
                     if step >= ms {
@@ -813,18 +1325,46 @@ impl Trainer {
         // run saves too: the weights trained so far are the deliverable.
         if (step > start_step || cancelled) && last_saved_step != Some(step) {
             if let Some(dir) = out_dir {
-                let state = self.state_for(step, micro_total, &run, optimizer.lr(), batches.len());
-                let dir = save_checkpoint_dir(Path::new(dir), step);
-                self.save_checkpoint_for_mode(model, &optimizer, &state, &dir, sync, adapter_mode)?;
-                checkpoints.push(dir);
+                let state = self.state_for(
+                    step,
+                    micro_total,
+                    &run,
+                    optimizer.lr(),
+                    n_batches,
+                    &eval_losses,
+                );
+                let ckpt_dir = save_checkpoint_dir(Path::new(dir), step);
+                self.save_checkpoint_for_mode(
+                    model,
+                    &optimizer,
+                    &state,
+                    &ckpt_dir,
+                    sync,
+                    adapter_mode,
+                )?;
+                checkpoints.push(ckpt_dir);
+                self.prune_checkpoints(Path::new(dir), &mut checkpoints)?;
             }
         }
 
         run.steps_done = step - start_step;
         run.global_step = step;
         run.checkpoints = checkpoints;
-        run.epoch_losses = epoch_means(&run.micro_losses, batches.len());
+        run.epoch_losses = epoch_means(&run.micro_losses, n_batches);
         run.cancelled = cancelled;
+        run.eval_losses = eval_losses.clone();
+        let elapsed = started.elapsed().as_secs_f64();
+        run.metrics = TrainingMetrics {
+            tokens_processed,
+            elapsed_secs: elapsed,
+            steps_done: run.steps_done,
+            micro_batches: run.micro_losses.len(),
+            peak_memory_bytes: process_rss_bytes(),
+            avg_tokens_per_sec: tokens_processed as f64 / elapsed.max(1e-9),
+            avg_steps_per_sec: run.steps_done as f64 / elapsed.max(1e-9),
+            final_grad_norm: last_grad_norm,
+            eval_losses,
+        };
         Ok(run)
     }
 
@@ -869,6 +1409,7 @@ impl Trainer {
         run: &TrainingRun,
         lr: f64,
         per_epoch: usize,
+        eval_losses: &[(usize, f64)],
     ) -> TrainerState {
         TrainerState {
             step,
@@ -877,7 +1418,29 @@ impl Trainer {
             micro_losses: run.micro_losses.clone(),
             epoch_losses: epoch_means(&run.micro_losses, per_epoch),
             config: self.config.clone(),
+            eval_losses: eval_losses.to_vec(),
+            pending_micro: 0,
+            dataset_epoch: micro_total / per_epoch.max(1),
+            dataset_batch_index: micro_total % per_epoch.max(1),
         }
+    }
+
+    /// Enforce `save_total_limit` (None/0 = keep all): remove the oldest
+    /// checkpoint directories beyond the limit.
+    fn prune_checkpoints(&self, root: &Path, written: &mut Vec<PathBuf>) -> Result<()> {
+        let limit = match self.config.save_total_limit {
+            Some(n) if n > 0 => n,
+            _ => return Ok(()),
+        };
+        while written.len() > limit {
+            let old = written.remove(0);
+            if old.exists() {
+                std::fs::remove_dir_all(&old)
+                    .map_err(|e| Error::Io(format!("{}: {e}", old.display())))?;
+            }
+        }
+        let _ = root;
+        Ok(())
     }
 }
 
@@ -972,6 +1535,52 @@ impl LrScheduler {
     }
 }
 
+/// Run the eval set and return the token-weighted mean loss.
+pub fn evaluate(model: &CausalLM, batches: &[TrainingBatch], ignore_index: i64) -> Result<f64> {
+    if batches.is_empty() {
+        return Err(Error::InvalidArgument(
+            "evaluate: the eval dataset produced no batches".into(),
+        ));
+    }
+    t4_autograd::set_dropout_active(false);
+    let mut total = 0.0f64;
+    let mut tokens = 0usize;
+    for b in batches {
+        let (loss, n) = b.loss(model, ignore_index)?;
+        let v = loss.data().item_f64()?;
+        if !v.is_finite() {
+            return Err(Error::InvalidArgument(format!(
+                "non-finite evaluation loss ({v})"
+            )));
+        }
+        total += v * n as f64;
+        tokens += n;
+    }
+    if tokens == 0 {
+        return Err(Error::InvalidArgument(
+            "evaluate: every eval batch is fully masked".into(),
+        ));
+    }
+    Ok(total / tokens as f64)
+}
+
+/// Resident memory of this process in bytes (Linux `/proc/self/statm`;
+/// `None` on platforms without an equivalent cheap counter).
+pub fn process_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let mut it = statm.split_whitespace();
+        let _size = it.next()?;
+        let resident: u64 = it.next()?.parse().ok()?;
+        Some(resident * 4096)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Checkpoints
 // ---------------------------------------------------------------------------
@@ -1011,9 +1620,17 @@ pub fn save_checkpoint<O: AdamLike>(
     state: &TrainerState,
     dir: &Path,
 ) -> Result<()> {
-    if dir.exists() {
-        std::fs::remove_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
-    }
+    atomic_write_dir(dir, |tmp| {
+        save_checkpoint_into(model, optimizer, state, tmp)
+    })
+}
+
+fn save_checkpoint_into<O: AdamLike>(
+    model: &CausalLM,
+    optimizer: &O,
+    state: &TrainerState,
+    dir: &Path,
+) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
 
     let named = model.named_parameters();
@@ -1041,6 +1658,8 @@ pub fn save_checkpoint<O: AdamLike>(
         .map_err(|e| Error::Serde(format!("trainer_state: {e}")))?;
     std::fs::write(dir.join("trainer_state.json"), json)
         .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
+    checkpoint::write_runtime_state(dir, state, &state.config)?;
+    write_manifest(dir, model, state, &state.config, "fullfinetuning")?;
     Ok(())
 }
 
@@ -1100,6 +1719,7 @@ pub fn restore_checkpoint<O: AdamLike>(
         .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
     let state: TrainerState = serde_json::from_str(&state_json)
         .map_err(|e| Error::Serde(format!("trainer_state: {e}")))?;
+    checkpoint::validate_runtime_state(dir, &state, &state.config)?;
     Ok(state)
 }
 
@@ -1116,14 +1736,22 @@ pub fn save_lora_checkpoint<O: AdamLike>(
     state: &TrainerState,
     dir: &Path,
 ) -> Result<()> {
+    atomic_write_dir(dir, |tmp| {
+        save_lora_checkpoint_into(model, optimizer, state, tmp)
+    })
+}
+
+fn save_lora_checkpoint_into<O: AdamLike>(
+    model: &CausalLM,
+    optimizer: &O,
+    state: &TrainerState,
+    dir: &Path,
+) -> Result<()> {
     let named = model.lora_parameters();
     if named.is_empty() {
         return Err(Error::InvalidArgument(
             "save_lora_checkpoint: the model carries no LoRA adapters".into(),
         ));
-    }
-    if dir.exists() {
-        std::fs::remove_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
     }
     std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
 
@@ -1143,6 +1771,8 @@ pub fn save_lora_checkpoint<O: AdamLike>(
         .map_err(|e| Error::Serde(format!("trainer_state: {e}")))?;
     std::fs::write(dir.join("trainer_state.json"), json)
         .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
+    checkpoint::write_runtime_state(dir, state, &state.config)?;
+    write_manifest(dir, model, state, &state.config, "lora")?;
     Ok(())
 }
 
@@ -1219,6 +1849,7 @@ pub fn restore_lora_checkpoint<O: AdamLike>(
         .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
     let state: TrainerState = serde_json::from_str(&state_json)
         .map_err(|e| Error::Serde(format!("trainer_state: {e}")))?;
+    checkpoint::validate_runtime_state(dir, &state, &state.config)?;
     Ok(state)
 }
 
@@ -1240,13 +1871,19 @@ pub fn save_qlora_checkpoint<O: AdamLike>(
             "save_qlora_checkpoint: the model carries no quantized (QLoRA) base".into(),
         ));
     }
-    save_lora_checkpoint(model, optimizer, state, dir)?;
-    let qcfg = model.quant_config().expect("has_qlora checked above");
-    let json = serde_json::to_string_pretty(&qcfg)
-        .map_err(|e| Error::Serde(format!("quant config: {e}")))?;
-    std::fs::write(dir.join(QUANT_CONFIG_FILE), json)
-        .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
-    Ok(())
+    atomic_write_dir(dir, |tmp| {
+        save_lora_checkpoint_into(model, optimizer, state, tmp)?;
+        let qcfg = model.quant_config().expect("has_qlora checked above");
+        let json = serde_json::to_string_pretty(&qcfg)
+            .map_err(|e| Error::Serde(format!("quant config: {e}")))?;
+        std::fs::write(tmp.join(QUANT_CONFIG_FILE), json)
+            .map_err(|e| Error::Io(format!("{}: {e}", tmp.display())))?;
+        // Rewrite the manifest so it includes quant_config.json and the
+        // QLoRA mode label.
+        checkpoint::write_runtime_state(tmp, state, &state.config)?;
+        write_manifest(tmp, model, state, &state.config, "qlora")?;
+        Ok(())
+    })
 }
 
 /// Restore a QLoRA-mode checkpoint written by [`save_qlora_checkpoint`]
@@ -1375,7 +2012,23 @@ pub fn save_checkpoint_ddp<O: AdamLike>(
             &state_json,
         )?;
     }
-    sync.barrier()?; // everyone's shard is on disk before the loop resumes
+    sync.barrier()?; // everyone's shard is on disk before the manifest
+    if rank == 0 {
+        // The manifest must cover every rank's shard, so it is written
+        // only after the barrier above.
+        checkpoint::write_runtime_state(dir, state, &state.config)?;
+        let mode = if adapter_mode {
+            if model.has_qlora() {
+                "qlora"
+            } else {
+                "lora"
+            }
+        } else {
+            "fullfinetuning"
+        };
+        write_manifest(dir, model, state, &state.config, mode)?;
+    }
+    sync.barrier()?; // manifest visible before the loop resumes
     Ok(())
 }
 

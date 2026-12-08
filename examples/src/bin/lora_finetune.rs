@@ -96,6 +96,7 @@ fn lora_config() -> LoraConfig {
         alpha: 16.0,
         target_modules: Vec::new(), // all linear projections
         seed: 7,
+        dropout: 0.0,
     }
 }
 

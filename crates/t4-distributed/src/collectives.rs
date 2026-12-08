@@ -53,14 +53,16 @@ fn f64s_to_le(v: &[f64]) -> Vec<u8> {
 }
 
 fn le_bytes_to_f64s(b: &[u8]) -> Result<Vec<f64>> {
-    if b.len() % 8 != 0 {
+    if !b.len().is_multiple_of(8) {
         return Err(Error::Io(format!(
             "collective: malformed f64 payload ({} bytes, not a multiple of 8)",
             b.len()
         )));
     }
-    Ok(b.chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+    Ok(b.as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_le_bytes(*c))
         .collect())
 }
 

@@ -187,6 +187,14 @@ pub fn write_demo_checkpoint(dir: impl AsRef<Path>) -> Result<()> {
     let tok_path = dir.join("tokenizer.json");
     std::fs::write(&tok_path, tokenizer)
         .map_err(|e| Error::Io(format!("{}: {e}", tok_path.display())))?;
+    // v1.0.2: a plain-text chat template that the demo vocabulary can
+    // encode (no special tokens needed) so the conversational pipeline and
+    // the Python/Studio workflows run against the demo checkpoint.
+    let chat_template = "{% for message in messages %}{% if message['role'] == 'user' %}User:                          {% elif message['role'] == 'assistant' %}Assistant: {% else %}System:                          {% endif %}{{ message['content'] + ' ' }}{% endfor %}";
+    let cfg = serde_json::json!({ "chat_template": chat_template });
+    let cfg_path = dir.join("tokenizer_config.json");
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap())
+        .map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
     Ok(())
 }
 

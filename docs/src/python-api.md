@@ -246,3 +246,40 @@ vlm2 = t4.VLM.from_pretrained("./vlm-dir")  # from_pretrained (bit-identical)
 `pixels` are `[B, C, H, W]` nested lists (floats) — image-file decoding
 is deliberately out of scope (a loud error names the boundary). See
 [Vision-Language Models](./vlm.md) for the architecture.
+
+## v1.0.2 — Target workflow
+
+```python
+import t4
+
+model = t4.T4Model.from_pretrained(
+    "org/model",                  # local dir or HF cache id
+    quantization="nf4",           # or "int4"; omit for fp32
+    compute_dtype="float16",      # or "float32"
+)
+model.enable_lora(rank=16, alpha=32.0, dropout=0.05)
+
+trainer = t4.Trainer(
+    model=model,
+    train_dataset=[{"messages": [{"role": "user", "content": "hi"},
+                                 {"role": "assistant", "content": "hello"}]}],
+    eval_dataset=None,
+    max_seq_length=2048,
+    per_device_train_batch_size=1,
+    gradient_accumulation_steps=8,
+    learning_rate=1e-4,
+    num_train_epochs=2,
+    gradient_checkpointing=True,
+    assistant_only_loss=True,
+    eval_steps=50,
+)
+run = trainer.train()
+print(run["epoch_losses"], run["tokens_per_sec"], run["eval_losses"])
+trainer.save_model("./finetuned")          # adapter dir for LoRA/QLoRA
+trainer.resume_from_checkpoint("./out/checkpoint-100")
+```
+
+The older API (`Trainer(model, mode="lora", ...).train("data.jsonl")`)
+still works for text-only JSONL. `T4Model.load_adapter(dir)` picks the
+PEFT or QLoRA loader from the directory contents.
+

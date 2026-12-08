@@ -1,3 +1,138 @@
+## 1.0.2 (2026-12-08)
+
+The GPU-readiness and Hugging Face compatibility release. The headline is
+not a new feature list — it is that the existing engine now runs the full
+conversational QLoRA workflow end to end, with honest status for the parts
+that need NVIDIA hardware.
+
+### Added
+
+- **Conversational supervised fine-tuning** (`t4-data::conversation`):
+  `read_conversations` accepts `{"messages": [...]}`,
+  `{"conversations": [{"from","value"}]}`, and `{"prompt","response"}`;
+  `tokenize_conversations` renders each conversation through the model's
+  **chat template** and emits per-position labels. With
+  `assistant_only_loss = true` every non-assistant token is labelled
+  `-100` (`t4_models::IGNORE_INDEX`), padding never contributes, and the
+  loss is computed only over assistant tokens. Verified with real
+  tokenized examples in `tests/integration/supervised.rs`.
+- **Chat templates** (`t4-models::chat_template`): a dependency-free
+  Jinja-subset renderer for the constructs real checkpoints use —
+  `{{ expression }}`, `{% for %}`, `{% if/elif/else %}`, `{% set %}`,
+  string concatenation, comparisons, `loop.index`, filters
+  (`trim`, `lower`, `upper`, `length`, `safe`, `e`, `tojson`, `default`)
+  and `raise_exception`. Templates come from `tokenizer_config.json`
+  (`chat_template`, string or named list) or `chat_template.jinja`;
+  built-in ChatML / Llama-3 / Mistral fallbacks cover checkpoints that
+  ship none. Unknown constructs fail loudly.
+- **Tokenizer configuration** (`t4-models::tokenizer_config`):
+  `tokenizer_config.json`, `special_tokens_map.json` and
+  `added_tokens.json` are read for BOS/EOS/PAD/UNK, model max length,
+  additional special tokens and the chat template. `Tokenizer` gained
+  `from_model_dir`, `bos/eos/pad/unk_token_id`, `special_tokens_map`,
+  `encode_special`, `apply_chat_template` and `encode_chat`.
+- **Supervised trainer** (`Trainer::train_supervised`,
+  `train_supervised_with_eval`): rectangular batches carry `input_ids`,
+  `labels`, `attention_mask`, `position_ids` and `segment_ids`.
+  Assistant-only loss, padding masks, packed-conversation boundaries and
+  activation checkpointing all run through one loop. Evaluation runs
+  every `eval_every_steps` and drives optional early stopping.
+- **Attention masks and position ids**: `CausalLM::forward_with_options`
+  accepts an additive `[B,1,S,S]` mask and per-batch `[B,S]` position
+  ids. `t4_data::build_attention_mask` produces a block-diagonal causal
+  mask so packed conversations never attend across their boundary.
+  Padding rows stay finite (diagonal allowed) instead of producing NaN.
+- **Activation checkpointing wired into the model**:
+  `CausalLM::set_gradient_checkpointing(true)` recomputes each block
+  sublayer in backward. `checkpoint_always` keeps trainable LoRA
+  adapters receiving gradients even when the block input is a frozen
+  embedding (the case plain `checkpoint` would silently freeze).
+- **LoRA dropout**: `LoraConfig.dropout` (default 0) applies inverted
+  dropout to the adapter input with a deterministic per-micro-batch seed;
+  a checkpointed recompute in backward sees the same mask.
+- **Payload-only QLoRA storage** (`quantize_base`,
+  `compact_quantized_base`, `expand_quantized_base`): the 4-bit base
+  weights keep their shape contract but their dense data is replaced by a
+  one-element broadcast zero; forwards compute straight from the packed
+  payload through `t4_autograd::linear_4bit` (transient dequantization
+  only in the backward). This removes the full-precision copy that the
+  Phase 7 representation kept resident during training.
+- **Checkpoint integrity and atomic writes** (`t4-trainer::checkpoint`):
+  every checkpoint is written to a temporary sibling, fsynced and renamed;
+  `manifest.json` records byte lengths and FNV-1a checksums for every file
+  plus the config fingerprint and model/quant configs.
+  `validate_checkpoint` re-checks all of it; `latest_valid_checkpoint`
+  skips corrupt directories and reports them. Scheduler state, RNG seed
+  and dataset position are persisted (`scheduler_state.json`,
+  `rng_state`, `dataset_state.json`) and validated on resume.
+- **Training metrics**: tokens processed, tokens/s, steps/s, elapsed
+  time, gradient norm, eval losses and process peak RSS are returned in
+  `TrainingRun::metrics` and the Python run dict.
+- **Python v1.0.2 workflow**:
+  `T4Model.from_pretrained(path, quantization="nf4", compute_dtype=...)`,
+  `enable_lora(rank, alpha, dropout, ...)`, `Trainer(model,
+  train_dataset=..., eval_dataset=..., max_seq_length=...,
+  per_device_train_batch_size=..., gradient_accumulation_steps=...,
+  num_train_epochs=..., gradient_checkpointing=True,
+  assistant_only_loss=True)`, `trainer.train()`, `trainer.save_model()`,
+  `trainer.resume_from_checkpoint()` and `T4Model.load_adapter()`. The
+  older `Trainer(model, mode=...)` / `.train("data.jsonl")` surface still
+  works unchanged.
+- **CLI**: `--quantization nf4|int4`, `--precision fp32|fp16`,
+  `--assistant-only-loss`, `--gradient-checkpointing`, `--packing`,
+  `--max-seq-length`, `--eval-data`, `--eval-steps`, `--save-total-limit`
+  and `--schedule`. Conversational datasets take the supervised path;
+  text JSONL keeps the Phase 5 path.
+- **Studio**: assistant-only loss, gradient checkpointing, packing and
+  compact QLoRA storage are exposed in the Fine-tune page and persisted
+  in Settings.
+- **CUDA runtime hardening**: stream and event types
+  (`CudaStream`, `CudaEvent`), context synchronization, process-wide
+  allocation counters (`memory_stats`: allocated/peak/live/total) and
+  launch validation (every kernel wrapper synchronizes so asynchronous
+  launch errors surface as `Error::Cuda`).
+- **Centralized GPU validation suite** (`tests/gpu/cuda_validation.rs`,
+  `#[ignore]`d): every kernel is executed on a real GPU, compared with
+  the CPU reference, tested at edge dimensions, exercised with invalid
+  inputs, and measured with events; allocation-leak and timing probes are
+  included. Run with
+  `cargo test -p t4-testsuite --test cuda_validation --features t4-kernels/cuda-kernels -- --ignored --nocapture`.
+
+### Fixed
+
+- Padding rows in an additive attention mask could produce an all-`-inf`
+  softmax row (NaN) that propagated into gradients; every query row now
+  keeps at least its diagonal allowed.
+- The Python tokenizer loaded only `tokenizer.json`, ignoring
+  `tokenizer_config.json` (and therefore the chat template); it now loads
+  the full model directory.
+- `DType::parse` now accepts the common `fp32` / `fp16` / `fp64` aliases.
+- Distributed checkpoints now carry the same manifest and runtime state
+  as single-process ones, so crash recovery validates them.
+
+### Verified in this environment
+
+- `cargo build --workspace`, `cargo test --workspace`: **516 passed,
+  0 failed, 10 ignored** (the ignored tests are the GPU-only validation
+  suite; they are never reported as passed).
+- `cargo clippy --workspace --all-targets -- -D warnings` and
+  `cargo fmt --all -- --check`: clean.
+- Python wheel `t4-1.0.2-cp38-abi3-manylinux_2_34_x86_64.whl` built and
+  installed; `tests/python_smoke.py`, `tests/python_model_api.py` and the
+  new `tests/python_v102.py` (quantized load, LoRA dropout, assistant-only
+  loss, gradient checkpointing, eval, adapter save/reload, inference) all
+  pass.
+- CLI: `t4 demo` → conversational QLoRA with `--assistant-only-loss
+  --gradient-checkpointing` → adapter export, exercised end to end.
+
+### Not verified (no GPU in this environment)
+
+- No NVIDIA driver, GPU or CUDA toolkit was available. The CUDA kernels
+  were **not executed**, the new GPU suite was **not run**, and no VRAM,
+  throughput or kernel-equivalence number is claimed. The suite is
+  hardware-gated and ignored by default; run it on a T4 with the
+  `cuda-kernels` feature to fill the compatibility matrix.
+
 # Changelog
 
 ## 1.0.1 (2026-12-08)

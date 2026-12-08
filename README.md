@@ -5,8 +5,19 @@ Python bindings included. Its own tensor engine, its own autograd, its own CUDA
 layer, all the way down — and a native desktop app for people who would rather
 not live in a terminal.
 
-**v1.0.1** adds T4 Studio (Windows, macOS, Linux), a zero-download demo
-checkpoint, and cross-platform installers. See [CHANGELOG.md](CHANGELOG.md).
+**v1.0.2** makes the conversational QLoRA workflow real: Hugging Face
+tokenizer configs and chat templates, assistant-only loss masking,
+packed sequences with block-diagonal attention, gradient checkpointing,
+payload-only 4-bit storage, atomic checkpoints with integrity manifests,
+and the target Python API
+(`from_pretrained(..., quantization="nf4")` → `enable_lora` →
+`Trainer(...).train()` → `save_model`). See [CHANGELOG.md](CHANGELOG.md).
+
+**Status honesty:** no NVIDIA GPU was available in the build environment.
+The CUDA kernels and the new GPU validation suite compile but were **not
+executed**; they are `#[ignore]`d and must be run on a T4. The CPU path,
+the full supervised QLoRA workflow, Python bindings, CLI and Studio are
+tested end to end.
 
 ---
 
@@ -22,7 +33,7 @@ checkpoint, and cross-platform installers. See [CHANGELOG.md](CHANGELOG.md).
 ```
 
 Both scripts build release binaries, install them, and wire up a desktop entry
-or Start Menu shortcut. They need Rust 1.85+ from <https://rustup.rs>; CUDA is
+or Start Menu shortcut. They need Rust 1.88+ from <https://rustup.rs>; CUDA is
 optional.
 
 ## Get started
@@ -66,13 +77,28 @@ pip install ../target/wheels/t4-*.whl
 ```python
 import t4
 
-model = t4.T4Model.from_pretrained("./model-dir")
-model.enable_lora(rank=8, alpha=16.0)
+# v1.0.2 target workflow (CPU-validated; GPU path hardware-gated)
+model = t4.T4Model.from_pretrained("./model-dir", quantization="nf4")
+model.enable_lora(rank=8, alpha=16.0, dropout=0.05)
 
-run = t4.Trainer(model, mode="lora", epochs=3).train("data.jsonl")
-print(run["epoch_losses"])
+trainer = t4.Trainer(
+    model=model,
+    train_dataset=[{"messages": [{"role": "user", "content": "hi"},
+                                 {"role": "assistant", "content": "hello"}]}],
+    max_seq_length=64,
+    per_device_train_batch_size=1,
+    gradient_accumulation_steps=2,
+    num_train_epochs=1,
+    learning_rate=1e-3,
+    gradient_checkpointing=True,
+    assistant_only_loss=True,
+)
+run = trainer.train()
+print(run["epoch_losses"], run["tokens_per_sec"])
+trainer.save_model("./adapter")
 
-model.to_gguf("model.gguf")  # llama.cpp-compatible export
+# older text-JSONL API still works:
+# run = t4.Trainer(model, mode="lora", epochs=3).train("data.jsonl")
 ```
 
 ---
@@ -90,9 +116,12 @@ The CPU engine is the reference path on all three. The CUDA layer loads
 `libcuda.so.1`, `libcuda.dylib` or `nvcuda.dll` at runtime and degrades to CPU
 with a clear message when no driver is present.
 
-\* The loader, device enumeration and capability gating are tested, but the
-CUDA kernels were not executed on NVIDIA hardware in this release. See
-[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
+\* The loader, device enumeration, capability gating, streams/events,
+allocation tracking and launch validation are implemented and CPU-side
+tested, but the CUDA kernels were **not executed on NVIDIA hardware** in
+this release (no GPU was available). The hardware-gated suite
+`tests/gpu/cuda_validation.rs` is `#[ignore]`d and never counts as a pass.
+See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
 
 ## Docs
 

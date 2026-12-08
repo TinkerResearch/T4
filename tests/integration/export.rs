@@ -301,6 +301,7 @@ fn trained_lora_adapter_merges_then_exports_bit_identically() -> Result<()> {
             alpha: 8.0,
             target_modules: vec![],
             seed: 7,
+            dropout: 0.0,
         },
     )?;
     let seqs: Vec<Vec<i64>> = (0..8)

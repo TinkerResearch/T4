@@ -15,5 +15,6 @@ t4-autograd = { workspace = true }
 t4-models = { workspace = true }
 t4-optim = { workspace = true }
 t4-export = { workspace = true }
+t4-data = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

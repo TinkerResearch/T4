@@ -1,7 +1,9 @@
 //! `t4 train` — full / LoRA / QLoRA fine-tuning from the command line.
 
 use t4_core::{Error, Result};
-use t4_trainer::{LrSchedule, OptimizerKind, Trainer, TrainerConfig, TrainingMode, TrainingRun};
+use t4_trainer::{
+    LrSchedule, OptimizerKind, Trainer, TrainerConfig, TrainingBatch, TrainingMode, TrainingRun,
+};
 
 use crate::flags::Flags;
 
@@ -47,7 +49,16 @@ fn print_run(run: &TrainingRun) {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    let flags = Flags::parse(args, &["qlora-dq"]).map_err(Error::InvalidArgument)?;
+    let flags = Flags::parse(
+        args,
+        &[
+            "qlora-dq",
+            "assistant-only-loss",
+            "gradient-checkpointing",
+            "packing",
+        ],
+    )
+    .map_err(Error::InvalidArgument)?;
     let model_dir = flags.req("model").map_err(Error::InvalidArgument)?;
     let data_path = flags.req("data").map_err(Error::InvalidArgument)?;
     let mode = Mode::parse(flags.get("mode").unwrap_or("lora"))?;
@@ -78,6 +89,28 @@ pub fn run(args: &[String]) -> Result<()> {
         .usize_or("qlora-group", 64)
         .map_err(Error::InvalidArgument)?;
     let out_dir = flags.get("out").unwrap_or("t4-output").to_string();
+    let assistant_only = flags.flag("assistant-only-loss");
+    let grad_ckpt = flags.flag("gradient-checkpointing");
+    let packing = flags.flag("packing");
+    let quantization = flags.get("quantization").map(|s| s.to_string());
+    let precision = flags.get("precision").map(|s| s.to_string());
+    let max_seq_len = flags
+        .usize_or("max-seq-length", seq_len)
+        .map_err(Error::InvalidArgument)?;
+    let eval_data = flags.get("eval-data").map(|s| s.to_string());
+    let eval_steps = flags
+        .usize_or("eval-steps", 0)
+        .map_err(Error::InvalidArgument)?;
+    let save_total = flags
+        .usize_or("save-total-limit", 0)
+        .map_err(Error::InvalidArgument)?;
+    if let Some(q) = &quantization {
+        if !matches!(q.as_str(), "nf4" | "int4") {
+            return Err(Error::InvalidArgument(format!(
+                "unknown --quantization '{q}' (nf4 | int4)"
+            )));
+        }
+    }
     let export_fmt = flags.get("export");
     if let Some(f) = export_fmt {
         if !matches!(f, "gguf" | "safetensors") {
@@ -89,6 +122,24 @@ pub fn run(args: &[String]) -> Result<()> {
 
     // ---- model + mode-specific injection ---------------------------------
     let mut model = t4_models::from_pretrained(model_dir)?;
+    if let Some(p) = &precision {
+        let dt = t4_core::DType::parse(p)?;
+        model.set_compute_dtype(dt)?;
+    }
+    if let Some(q) = &quantization {
+        let scheme = t4_quant::FourBitScheme::parse(q)?;
+        let inj = t4_models::qlora::quantize_base(
+            &mut model,
+            scheme,
+            qlora_group,
+            flags.flag("qlora-dq"),
+        )?;
+        let compacted = t4_models::qlora::compact_quantized_base(&mut model)?;
+        println!(
+            "quantized base: {} weights, {} -> {} bytes (max error {:.6}); {compacted} compacted",
+            inj.quantized_weights, inj.base_bytes_full, inj.base_bytes_packed, inj.max_error
+        );
+    }
     println!(
         "loaded {model_dir}: {} parameters, {} layers, hidden {}",
         model.num_parameters(),
@@ -114,6 +165,7 @@ pub fn run(args: &[String]) -> Result<()> {
                     alpha: lora_alpha,
                     target_modules: Vec::new(), // every linear projection
                     seed: lora_seed,
+                    dropout: 0.0,
                 },
             )?;
             println!(
@@ -123,56 +175,53 @@ pub fn run(args: &[String]) -> Result<()> {
             );
         }
         Mode::Qlora => {
-            let scheme = flags.get("qlora-scheme").unwrap_or("nf4");
-            let scheme = t4_quant::FourBitScheme::parse(scheme)?;
-            let dq = flags.flag("qlora-dq");
-            let inj = t4_models::qlora::enable_qlora(
-                &mut model,
-                &t4_models::qlora::QloraConfig {
-                    scheme,
-                    group_size: qlora_group,
-                    lora: t4_models::lora::LoraConfig {
+            if model.has_qlora() {
+                // --quantization already produced the base; inject adapters.
+                let inj = t4_models::lora::enable_lora(
+                    &mut model,
+                    &t4_models::lora::LoraConfig {
                         rank: lora_rank,
                         alpha: lora_alpha,
                         target_modules: Vec::new(),
                         seed: lora_seed,
+                        dropout: 0.0,
                     },
-                    double_quant: dq,
-                },
-            )?;
-            println!(
-                "mode: QLoRA ({scheme:?} group {qlora_group}, double_quant {dq}) — {} adapters \
-                 over the quantized frozen base",
-                inj.adapters
-            );
+                )?;
+                println!(
+                    "mode: QLoRA over the pre-quantized base — {} adapters",
+                    inj.adapters
+                );
+            } else {
+                let scheme = flags.get("qlora-scheme").unwrap_or("nf4");
+                let scheme = t4_quant::FourBitScheme::parse(scheme)?;
+                let dq = flags.flag("qlora-dq");
+                let inj = t4_models::qlora::enable_qlora(
+                    &mut model,
+                    &t4_models::qlora::QloraConfig {
+                        scheme,
+                        group_size: qlora_group,
+                        lora: t4_models::lora::LoraConfig {
+                            rank: lora_rank,
+                            alpha: lora_alpha,
+                            target_modules: Vec::new(),
+                            seed: lora_seed,
+                            dropout: 0.0,
+                        },
+                        double_quant: dq,
+                    },
+                )?;
+                println!(
+                    "mode: QLoRA ({scheme:?} group {qlora_group}, double_quant {dq}) — {} \
+                     adapters over the quantized frozen base",
+                    inj.adapters
+                );
+            }
         }
     }
 
     // ---- data pipeline ----------------------------------------------------
-    let tok_path = std::path::Path::new(model_dir).join("tokenizer.json");
-    let tok = t4_models::Tokenizer::from_file(&tok_path.to_string_lossy())?;
-    let records = t4_data::read_jsonl(data_path)?;
-    let seqs = t4_data::tokenize_records(&records, &tok)?;
-    // nanoGPT-style packing with the byte-level space separator when the
-    // vocab carries it, else plain concatenation.
-    let sep = tok.token_to_id("Ġ");
-    let packed = t4_data::pack_blocks(&seqs, seq_len, sep)?;
+    let tok = t4_models::Tokenizer::from_model_dir(std::path::Path::new(model_dir))?;
     let seed = flags.f64_or("seed", 42.0).map_err(Error::InvalidArgument)? as u64;
-    let batches = t4_data::make_batches(&packed, batch_size, seed)?;
-    println!(
-        "dataset: {} records -> {} blocks of {seq_len} -> {} batches of [{batch_size}, {seq_len}]",
-        records.len(),
-        packed.blocks.len(),
-        batches.len()
-    );
-    if batches.is_empty() {
-        return Err(Error::InvalidArgument(format!(
-            "no batches: {seq_len}-token blocks need at least {seq_len} tokens across the \
-             dataset ({seqs:?} sequences)"
-        )));
-    }
-
-    // ---- the trainer --------------------------------------------------------
     let optimizer = match flags.get("optimizer").unwrap_or("adamw") {
         "adamw" => OptimizerKind::AdamW,
         "adamw8bit" => OptimizerKind::AdamW8Bit,
@@ -182,7 +231,7 @@ pub fn run(args: &[String]) -> Result<()> {
             )))
         }
     };
-    let cfg = TrainerConfig {
+    let mut cfg = TrainerConfig {
         mode: mode.training_mode(),
         epochs,
         batch_size,
@@ -193,11 +242,144 @@ pub fn run(args: &[String]) -> Result<()> {
         max_grad_norm: Some(1.0),
         seed,
         optimizer,
+        assistant_only_loss: assistant_only,
+        gradient_checkpointing: grad_ckpt,
+        eval_every_steps: if eval_steps > 0 {
+            Some(eval_steps)
+        } else {
+            None
+        },
+        max_seq_length: Some(max_seq_len),
+        save_total_limit: if save_total > 0 {
+            Some(save_total)
+        } else {
+            None
+        },
         ..Default::default()
     };
+    if let Some(schedule) = flags.get("schedule") {
+        cfg.schedule = match schedule {
+            "constant" => LrSchedule::Constant,
+            "linear" | "linearwarmup" => LrSchedule::LinearWarmup,
+            "cosine" => LrSchedule::Cosine,
+            other => {
+                return Err(Error::InvalidArgument(format!(
+                    "unknown --schedule '{other}' (constant | linear | cosine)"
+                )))
+            }
+        };
+    }
     let trainer = Trainer::new(cfg);
-    let run = trainer.train(&model, &batches, Some(&out_dir))?;
+
+    // Conversational datasets take the supervised path (chat template +
+    // per-position labels); plain {"text"} JSONL keeps the Phase 5 path.
+    let conversations = t4_data::read_conversations(data_path);
+    let run = if let Ok(conversations) = conversations {
+        let samples = t4_data::tokenize_conversations(
+            &conversations,
+            &tok,
+            max_seq_len,
+            assistant_only,
+            true,
+        )?;
+        let pad = tok.pad_token_id().unwrap_or(0);
+        let batches = if packing {
+            let (blocks, dropped) = t4_data::pack_supervised(&samples, max_seq_len)?;
+            println!(
+                "dataset: {} conversations -> {} packed blocks of {max_seq_len} ({dropped} tail \
+                 tokens dropped)",
+                conversations.len(),
+                blocks.len()
+            );
+            t4_data::make_supervised_batches(&blocks, batch_size, seed, pad)?
+        } else {
+            println!(
+                "dataset: {} conversations -> {} samples ({} tokens max)",
+                conversations.len(),
+                samples.len(),
+                max_seq_len
+            );
+            t4_data::make_supervised_batches(&samples, batch_size, seed, pad)?
+        };
+        let train_batches: Vec<TrainingBatch> =
+            batches.iter().map(TrainingBatch::from_supervised).collect();
+        let eval_batches: Vec<TrainingBatch> = match &eval_data {
+            Some(path) => {
+                let eval_conv = t4_data::read_conversations(path)?;
+                let eval_samples = t4_data::tokenize_conversations(
+                    &eval_conv,
+                    &tok,
+                    max_seq_len,
+                    assistant_only,
+                    true,
+                )?;
+                t4_data::make_supervised_batches(&eval_samples, batch_size, seed, pad)?
+                    .iter()
+                    .map(TrainingBatch::from_supervised)
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        if train_batches.is_empty() {
+            return Err(Error::InvalidArgument(format!(
+                "no batches from {data_path} at batch_size {batch_size} / seq_len {max_seq_len}"
+            )));
+        }
+        println!(
+            "supervised: {} train batches, {} eval batches, assistant_only_loss={assistant_only}",
+            train_batches.len(),
+            eval_batches.len()
+        );
+        trainer.train_supervised_with_eval(
+            &mut model,
+            &train_batches,
+            &eval_batches,
+            Some(&out_dir),
+            &mut |_| t4_trainer::TrainControl::Continue,
+        )?
+    } else {
+        let records = t4_data::read_jsonl(data_path)?;
+        let seqs = t4_data::tokenize_records(&records, &tok)?;
+        let sep = tok.token_to_id("Ġ");
+        let packed = t4_data::pack_blocks(&seqs, seq_len, sep)?;
+        let batches = t4_data::make_batches(&packed, batch_size, seed)?;
+        println!(
+            "dataset: {} records -> {} blocks of {seq_len} -> {} batches of \
+             [{batch_size}, {seq_len}]",
+            records.len(),
+            packed.blocks.len(),
+            batches.len()
+        );
+        if batches.is_empty() {
+            return Err(Error::InvalidArgument(format!(
+                "no batches: {seq_len}-token blocks need at least {seq_len} tokens across the \
+                 dataset ({seqs:?} sequences)"
+            )));
+        }
+        trainer.train(&model, &batches, Some(&out_dir))?
+    };
     print_run(&run);
+    if run.metrics.tokens_processed > 0 {
+        println!(
+            "metrics: {} tokens, {:.2} tok/s, {:.3} steps/s, elapsed {:.1}s, peak RSS {}",
+            run.metrics.tokens_processed,
+            run.metrics.avg_tokens_per_sec,
+            run.metrics.avg_steps_per_sec,
+            run.metrics.elapsed_secs,
+            run.metrics
+                .peak_memory_bytes
+                .map(|b| format!("{:.1} MiB", b as f64 / 1_048_576.0))
+                .unwrap_or_else(|| "n/a".to_string())
+        );
+    }
+    if !run.eval_losses.is_empty() {
+        let evals: Vec<String> = run
+            .eval_losses
+            .iter()
+            .map(|(s, l)| format!("step {s}: {l:.4}"))
+            .collect();
+        println!("eval losses: {}", evals.join(" -> "));
+    }
 
     // ---- adapter artifacts + optional merged export --------------------------
     match mode {

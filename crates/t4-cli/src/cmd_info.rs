@@ -29,6 +29,17 @@ pub fn run(_args: &[String]) -> Result<()> {
             d.total_memory / 1024 / 1024
         );
     }
+    if !devices.is_empty() {
+        let stats = t4_cuda::memory_stats();
+        println!(
+            "cuda allocations: {} live, {} bytes (peak {} bytes, {} total)",
+            stats.live_buffers, stats.allocated_bytes, stats.peak_bytes, stats.total_allocations
+        );
+    }
+    #[cfg(feature = "cuda-kernels")]
+    println!("cuda kernels: compiled into this build");
+    #[cfg(not(feature = "cuda-kernels"))]
+    println!("cuda kernels: not compiled (build with --features cuda-kernels)");
     println!();
     let archs: Vec<String> = t4_models::supported_architectures()
         .iter()
@@ -42,6 +53,9 @@ pub fn run(_args: &[String]) -> Result<()> {
         "python: native extension t4_native (Tensor, Var, T4Model, Trainer) — \
          `import t4` after `maturin develop`"
     );
+    if let Some(rss) = t4_trainer::process_rss_bytes() {
+        println!("process RSS: {:.1} MiB", rss as f64 / 1_048_576.0);
+    }
     println!("export: GGUF (llama family) + HF safetensors — `t4 export --help`");
     Ok(())
 }

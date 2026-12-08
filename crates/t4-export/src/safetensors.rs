@@ -26,6 +26,8 @@
 //! `tests/reference_forward.py` reads this writer's output with an
 //! independent pure-NumPy reader.
 
+#![allow(clippy::chunks_exact_to_as_chunks)] // fixed-width byte decoding
+
 use std::collections::BTreeMap;
 
 use t4_core::{DType, Error, Result, Shape};
@@ -285,7 +287,7 @@ fn dtype_name(dt: DType) -> &'static str {
 /// Build a storage from little-endian raw bytes (exact, width per dtype).
 pub(crate) fn storage_from_le_bytes(dt: DType, bytes: &[u8]) -> Result<Storage> {
     let len = bytes.len();
-    if len % dt.size_bytes() != 0 {
+    if !len.is_multiple_of(dt.size_bytes()) {
         return Err(Error::InvalidArgument(format!(
             "safetensors: byte length {len} is not a multiple of the {dt:?} element size"
         )));

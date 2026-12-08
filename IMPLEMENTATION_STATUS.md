@@ -1,82 +1,67 @@
-# Implementation status — T4 v1.0.1
+# Implementation status — T4 v1.0.2
 
 Last updated: 2026-12-08.
 
-This file is the single, honest snapshot of what the repository ships and
-what it has actually verified. The detailed phase plan and acceptance
-criteria live in `ROADMAP.md`; user-facing documentation lives in
-`docs/src/`.
+This is the single honest snapshot of what the repository ships and what it
+has actually verified. The phase plan lives in `ROADMAP.md`; user-facing
+documentation lives in `docs/src/`.
 
 ## Release status
 
 | Area | Status | Evidence |
 | --- | --- | --- |
 | Rust workspace | ✅ builds | `cargo build --workspace --all-targets` |
-| Test suite | ✅ 494 passed, 0 failed | `cargo test --workspace` |
+| Test suite | ✅ 516 passed, 0 failed, 10 ignored | `cargo test --workspace` (ignored = GPU-only suite, never counted as passed) |
 | Lints / format | ✅ clean | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` |
-| CLI | ✅ v1.0.1 | `t4 --version`; `t4 demo` → `train` → `export` exercised end to end |
-| Desktop app | ✅ v1.0.1 | `t4-studio --selftest` (demo checkpoint → LoRA → GGUF) and offscreen UI render tests |
-| Python bindings | ✅ builds | maturin abi3 wheel path; smoke tests in CI |
-| Linux | ✅ | installer, `.desktop` entry, CPU and optional CUDA driver loading |
-| macOS | ✅ | installer, `.app` bundle, CPU and optional CUDA driver loading |
-| Windows | ✅ | PowerShell installer, Start Menu shortcut, CPU and optional `nvcuda.dll` loading |
-| CUDA kernel runtime | ⚠️ not verified | no GPU was available; CPU-side gating and driver-missing paths are tested |
+| CPU supervised QLoRA | ✅ end-to-end | `tests/integration/supervised.rs`, `tests/python_v102.py` |
+| Python bindings | ✅ v1.0.2 | abi3 wheel built + installed; smoke, model API and v1.0.2 workflow scripts pass |
+| CLI | ✅ v1.0.2 | `t4 demo` → conversational QLoRA → adapter export exercised |
+| Desktop app | ✅ v1.0.2 | `t4-studio --selftest`; offscreen UI tests |
+| CUDA runtime | ⚠️ implemented, **not executed** | streams/events, memory tracking, launch validation, GPU suite compile; no GPU/driver in this environment |
+| Real HF models | ✅ loader path, ⚠️ real-model run | Llama/Mistral/Qwen/GPT-2 load+forward tested on fixtures; no network model downloaded here |
+| CELL-3 integration | ⚠️ harness only | `examples/src/bin/cell3_finetune.rs`; the actual CELL-3 weights were not supplied, so no real run is claimed |
 
 ## Phases
 
 | Phase | Status | Notes |
 | --- | --- | --- |
-| 1. Foundation | ✅ | workspace, devices, CPU storage, CUDA init/allocation, bindings |
-| 2. Tensor + autograd | ✅ | ops, matmul, reverse-mode autodiff, gradient checks |
-| 3. Transformer engine | ✅ | RMSNorm, RoPE, SwiGLU, GQA attention; CPU reference fully differentiated |
-| 4. Model loading | ✅ | safetensors, HF config/name mapping (GPT-2, Llama, Mistral, Qwen2), ByteLevel BPE |
-| 5. Training | ✅ | AdamW, schedules, JSONL pipeline, accumulation, clipping, checkpoints, auto-recovery |
-| 6. LoRA | ✅ | injection, frozen base, PEFT-style adapter save/load, merge with weight-equivalence checks |
-| 7. QLoRA | ✅ | INT8/INT4/NF4 quantisation, 8-bit AdamW, quantised matmul, adapter save/load/merge |
-| 8. GPU optimisation | ✅ code / ⚠️ runtime | flash attention, fused kernels, activation checkpointing, double quantisation |
-| 9. Distributed | ✅ CPU | TCP ring all-reduce, sharded checkpoints, bit-identical replicas |
-| 10. RL + multimodal | ✅ | reward model, DPO, GRPO, PPO, ViT-style vision tower |
-| 11. Ecosystem | ✅ | CLI, Python API, GGUF, HF export, offline hub cache, docs |
-| 12. v1.0 release | ✅ | clippy/CI gates, memory audit, packaging, benchmarks |
-| 13. v1.0.1 desktop | ✅ | T4 Studio, `t4 demo`, cross-platform installers, CI matrix |
+| 1–13 | ✅ | preserved from v1.0.1; all 494 baseline tests still pass |
+| 14. CUDA runtime validation | ⚠️ PARTIAL | driver/context/device/stream/event/memory-tracking/launch-validation implemented and CPU-tested; kernels compile only with `cuda-kernels`; **no GPU was available to execute them**. `tests/gpu/cuda_validation.rs` is `#[ignore]`d and must be run on hardware. |
+| 15. Hugging Face compatibility | ✅ CPU-validated | tokenizer_config/special_tokens_map/added_tokens, chat templates (Jinja subset), special-token ids, encode/decode, model loading for GPT-2/Llama/Mistral/Qwen. No live Hub download (offline cache only, by design). |
+| 16. Production QLoRA | ✅ CPU-validated | NF4/INT4/DQ quantization, payload-only storage, quantized-linear autograd, adapter-only training, AdamW/8-bit, dropout, save/load/merge. GPU kernels unverified. |
+| 17. Training engine | ✅ | supervised loss with ignore index, assistant-only masking, packing with block-diagonal masks, eval, metrics, schedules, clipping, early stopping. |
+| 18. Colab reliability | ✅ | atomic checkpoints, integrity manifests, scheduler/RNG/dataset state, corrupt-checkpoint rejection, config-fingerprint resume validation. |
+| 19. GPU memory optimization | ⚠️ PARTIAL | payload-only storage + gradient checkpointing + memory reporting implemented; actual VRAM savings unmeasured without a GPU. |
+| 20. CELL-3 integration | ⚠️ BLOCKED | workflow and synthetic smoke test implemented; actual CELL-3 model/tokenizer files were not provided, so the real run is not claimed. |
+| 21. Benchmarks/compatibility | ⚠️ PARTIAL | CPU benchmarks and compatibility matrix updated; CUDA-vs-CPU and VRAM numbers require hardware. |
 
-## Desktop app
+## What v1.0.2 adds
 
-`crates/t4-studio` is a native `eframe`/`egui` application with four
-pages:
-
-- **Overview** — checkpoint/dataset inspection, environment and quick start.
-- **Fine-tune** — LoRA, QLoRA and full fine-tuning with live loss,
-  throughput, logs, stop/reset, and optional export after training.
-- **Export** — merge an adapter and write GGUF or a Hugging Face
-  safetensors directory.
-- **Settings** — persisted defaults.
-
-It never blocks the UI thread: training and export run on worker threads
-and report through channels. Settings are stored in the platform config
-directory. The app works without a GPU and falls back to the CPU engine.
-
-## Installers
-
-- `scripts/install.sh` — Linux and macOS. Installs `t4` and
-  `t4-studio`, a `.desktop` entry and SVG icon on Linux, or a minimal
-  `.app` bundle on macOS. Supports `--prefix`, `--no-studio`,
-  `--python`, `--uninstall`, `--purge`.
-- `scripts/install.ps1` — Windows. Installs under
-  `%LOCALAPPDATA%\T4`, adds the user PATH entry and a Start Menu
-  shortcut. Supports `-NoStudio`, `-NoPath`, `-NoShortcut`, `-Python`,
-  `-Uninstall`, `-Purge`.
-
-Both scripts build from source with the locked dependency set.
+- Conversational data pipeline (`t4-data::conversation`) with chat-template
+  rendering and `-100` assistant-only labels.
+- Attention masks and per-batch position ids; packed conversations cannot
+  attend across segment boundaries.
+- Activation checkpointing wired into the model, including the frozen-input
+  adapter case (`checkpoint_always`).
+- LoRA dropout with deterministic, resume-stable masks.
+- Payload-only QLoRA storage: the dense dequantized base is replaced by a
+  broadcast-zero placeholder; forwards compute from packed 4-bit payloads.
+- Atomic checkpoints with `manifest.json` (sizes + FNV-1a checksums),
+  scheduler/RNG/dataset state, and validation on resume.
+- Training metrics and evaluation.
+- Python v1.0.2 API, CLI flags, Studio controls and an updated Colab
+  notebook.
+- CUDA streams/events, allocation counters and kernel launch validation.
 
 ## Known gaps
 
-- CUDA kernels have not been executed on NVIDIA hardware in this
-  release. The capability logic, loader error paths and CPU fallback are
-  tested; the GPU compatibility matrix remains marked "not yet".
-- The Studio loads local checkpoints only. It does not download from the
-  Hugging Face Hub; use `huggingface-cli download` first.
-- Greedy generation has no KV cache yet; long generations re-run the
-  full forward pass.
+- **No GPU execution.** No NVIDIA driver, GPU or CUDA toolkit was present.
+  CUDA kernels were not run, no VRAM/throughput number is claimed, and the
+  compatibility matrix's GPU rows remain "not yet". The GPU suite is
+  hardware-gated and ignored by default.
+- CELL-3's real weights/tokenizer were not supplied; the integration is a
+  harness plus a synthetic smoke test.
+- Hugging Face downloads are out of scope by the zero-dependency doctrine:
+  populate the local hub cache with `huggingface-cli download` first.
 - The distributed backend uses TCP, not NCCL.
-- The PyPI upload requires credentials and is not part of the build.
+- Greedy generation still has no KV cache.

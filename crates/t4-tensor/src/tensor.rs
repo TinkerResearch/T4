@@ -58,6 +58,25 @@ impl Tensor {
         }
     }
 
+    /// A **broadcast** zero tensor: the logical `shape` with a single
+    /// zero element of backing storage and zero strides (every position
+    /// reads the same element). Used by the QLoRA payload-only mode to
+    /// keep a weight Var's shape contract while storing no dense copy.
+    pub fn broadcast_zero(shape: Shape, dtype: DType) -> Result<Tensor> {
+        if shape.numel() == 0 {
+            return Err(Error::InvalidArgument(
+                "broadcast_zero: shape must have at least one element".into(),
+            ));
+        }
+        let rank = shape.rank();
+        Ok(Tensor::from_parts(
+            Arc::new(Storage::zeros(dtype, 1)),
+            shape,
+            vec![0; rank],
+            0,
+        ))
+    }
+
     /// A zero tensor.
     pub fn zeros(shape: Shape, dtype: DType) -> Result<Tensor> {
         Tensor::from_storage(Storage::zeros(dtype, shape.numel()), shape)

@@ -10,3 +10,4 @@ rust-version.workspace = true
 [dependencies]
 t4-core = { workspace = true }
 t4-tensor = { workspace = true }
+t4-quant = { workspace = true }

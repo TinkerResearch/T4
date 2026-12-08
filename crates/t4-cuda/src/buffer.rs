@@ -1,12 +1,59 @@
 //! GPU memory buffers: alloc / free / copy / fill, plus host transfers.
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use t4_core::{DType, Error, Result, Shape};
 use t4_tensor::Tensor;
 
 use crate::context::CudaContext;
 use crate::driver::{check, driver, CUdeviceptr};
+
+/// Process-wide CUDA allocation counters (v1.0.2). `peak_bytes` is the
+/// high-water mark of live device bytes; `total_allocations` counts every
+/// successful `cuMemAlloc` (leak probes compare live vs allocated).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MemoryStats {
+    pub allocated_bytes: u64,
+    pub peak_bytes: u64,
+    pub live_buffers: u64,
+    pub total_allocations: u64,
+}
+
+static ALLOCATED: AtomicU64 = AtomicU64::new(0);
+static PEAK: AtomicU64 = AtomicU64::new(0);
+static LIVE: AtomicU64 = AtomicU64::new(0);
+static TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Current CUDA allocation counters.
+pub fn memory_stats() -> MemoryStats {
+    MemoryStats {
+        allocated_bytes: ALLOCATED.load(Ordering::Relaxed),
+        peak_bytes: PEAK.load(Ordering::Relaxed),
+        live_buffers: LIVE.load(Ordering::Relaxed),
+        total_allocations: TOTAL.load(Ordering::Relaxed),
+    }
+}
+
+/// Reset the counters (the leak probe's baseline).
+pub fn reset_memory_stats() {
+    ALLOCATED.store(0, Ordering::Relaxed);
+    PEAK.store(0, Ordering::Relaxed);
+    LIVE.store(0, Ordering::Relaxed);
+    TOTAL.store(0, Ordering::Relaxed);
+}
+
+fn record_alloc(bytes: usize) {
+    let now = ALLOCATED.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64;
+    PEAK.fetch_max(now, Ordering::Relaxed);
+    LIVE.fetch_add(1, Ordering::Relaxed);
+    TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+fn record_free(bytes: usize) {
+    ALLOCATED.fetch_sub(bytes as u64, Ordering::Relaxed);
+    LIVE.fetch_sub(1, Ordering::Relaxed);
+}
 
 /// A raw byte-range allocation on a GPU.
 ///
@@ -44,6 +91,7 @@ impl CudaBuffer {
                 (other, _) => other,
             });
         }
+        record_alloc(bytes);
         Ok(CudaBuffer {
             ctx: Rc::clone(&ctx.inner),
             ptr,
@@ -61,7 +109,9 @@ impl CudaBuffer {
         self.len_bytes
     }
 
-    fn bind(&self) -> Result<()> {
+    /// Bind the buffer's context to the calling thread (public so kernel
+    /// launch wrappers can guarantee the right context before a launch).
+    pub fn bind(&self) -> Result<()> {
         let d = driver()?;
         unsafe { check((d.cu_ctx_set_current)(self.ctx.ctx)) }
     }
@@ -111,7 +161,7 @@ impl CudaBuffer {
     pub fn fill_f32(&self, value: f32) -> Result<()> {
         self.bind()?;
         let d = driver()?;
-        if self.len_bytes % 4 != 0 {
+        if !self.len_bytes.is_multiple_of(4) {
             return Err(Error::InvalidArgument(
                 "fill_f32: buffer length must be a multiple of 4 bytes".into(),
             ));
@@ -124,6 +174,13 @@ impl CudaBuffer {
     pub fn full_f32(ctx: &CudaContext, n: usize, value: f32) -> Result<CudaBuffer> {
         let buf = CudaBuffer::alloc(ctx, n * 4)?;
         buf.fill_f32(value)?;
+        Ok(buf)
+    }
+
+    /// Upload raw bytes (quantized payloads, i8 codes, ...).
+    pub fn from_bytes(ctx: &CudaContext, bytes: &[u8]) -> Result<CudaBuffer> {
+        let buf = CudaBuffer::alloc(ctx, bytes.len())?;
+        buf.copy_from_host(bytes)?;
         Ok(buf)
     }
 
@@ -169,8 +226,10 @@ impl CudaBuffer {
         let mut data = vec![0u8; self.len_bytes];
         self.copy_to_host(&mut data)?;
         let f32s: Vec<f32> = data
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         Tensor::from_f32s(f32s, Shape::new(vec![n])?)
     }
@@ -182,7 +241,9 @@ impl Drop for CudaBuffer {
         unsafe {
             if let Ok(d) = driver() {
                 let _ = (d.cu_ctx_set_current)(self.ctx.ctx);
-                let _ = (d.cu_mem_free)(self.ptr);
+                if (d.cu_mem_free)(self.ptr) == 0 {
+                    record_free(self.len_bytes);
+                }
             }
         }
     }

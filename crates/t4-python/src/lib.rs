@@ -561,12 +561,11 @@ fn version() -> &'static str {
 // T4Model (Phase 11: the model engine through PyO3)
 // ---------------------------------------------------------------------------
 
-use t4_data::{make_batches, pack_blocks, read_jsonl, tokenize_records};
 use t4_models::lora::{LoraConfig, LoraInjection};
 use t4_models::qlora::{QloraConfig, QloraInjection};
-use t4_models::{CausalLM, Tokenizer as RTokenizer};
+use t4_models::{CausalLM, ChatMessage, Tokenizer as RTokenizer};
 use t4_quant::FourBitScheme;
-use t4_trainer::{LrSchedule, OptimizerKind, Trainer, TrainerConfig, TrainingMode};
+use t4_trainer::{LrSchedule, OptimizerKind, Trainer, TrainerConfig, TrainingBatch, TrainingMode};
 
 /// The model as seen from Python — `#[pyclass(unsendable)]` because the
 /// autograd graph is `Rc`-based (single-threaded by design, like the
@@ -627,9 +626,43 @@ impl PyModel {
     /// `model.safetensors`, optional shard index + `tokenizer.json`).
     /// An `"org/name"` id resolves against the local HF hub cache.
     #[staticmethod]
-    fn from_pretrained(path: &str) -> PyResult<PyModel> {
+    #[pyo3(signature = (path, quantization=None, compute_dtype=None, double_quant=false, group_size=64, compact=true))]
+    fn from_pretrained(
+        path: &str,
+        quantization: Option<&str>,
+        compute_dtype: Option<&str>,
+        double_quant: bool,
+        group_size: usize,
+        compact: bool,
+    ) -> PyResult<PyModel> {
         let dir = std::path::PathBuf::from(path);
-        let lm = r(t4_models::from_pretrained(path))?;
+        let mut lm = r(t4_models::from_pretrained(path))?;
+        if let Some(dt) = compute_dtype {
+            let dt = r(DType::parse(dt)).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            r(lm.set_compute_dtype(dt))?;
+        }
+        if let Some(q) = quantization {
+            let scheme = match q.to_ascii_lowercase().as_str() {
+                "nf4" => FourBitScheme::Nf4,
+                "int4" => FourBitScheme::Int4,
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "quantization '{other}' — expected 'nf4' or 'int4'"
+                    )))
+                }
+            };
+            let inj = r(t4_models::qlora::quantize_base(
+                &mut lm,
+                scheme,
+                group_size,
+                double_quant,
+            ))?;
+            if compact {
+                r(t4_models::qlora::compact_quantized_base(&mut lm))?;
+            }
+            // A small, honest summary the caller can assert on.
+            let _ = inj;
+        }
         Ok(PyModel { lm, dir })
     }
 
@@ -703,20 +736,17 @@ impl PyModel {
     /// `alpha`, optional target-module names, `seed`) and freeze the
     /// whole base. Returns the adapter count. The forward is unchanged
     /// while `B = 0`.
-    #[pyo3(signature = (rank=8, alpha=16.0, targets=None, seed=7))]
+    #[pyo3(signature = (rank=8, alpha=16.0, dropout=0.0, targets=None, seed=7))]
     fn enable_lora(
         &mut self,
         rank: usize,
         alpha: f64,
+        dropout: f64,
         targets: Option<Vec<String>>,
         seed: u64,
     ) -> PyResult<usize> {
-        if self.lm.has_qlora() {
-            return Err(PyValueError::new_err(
-                "the model already carries a quantized (QLoRA) base — reload before injecting \
-                 plain LoRA",
-            ));
-        }
+        // Adapters over an already-quantized base are the QLoRA workflow;
+        // plain LoRA over a dense base is unchanged.
         let inj: LoraInjection = r(t4_models::lora::enable_lora(
             &mut self.lm,
             &LoraConfig {
@@ -724,6 +754,7 @@ impl PyModel {
                 alpha,
                 target_modules: targets.unwrap_or_default(),
                 seed,
+                dropout,
             },
         ))?;
         Ok(inj.adapters)
@@ -746,6 +777,17 @@ impl PyModel {
     /// one it was trained on).
     fn load_lora_adapter(&mut self, dir: &str) -> PyResult<()> {
         r(t4_models::lora::load_lora_adapter(&mut self.lm, dir))
+    }
+
+    /// Load either adapter flavor (PEFT or QLoRA) by inspecting the
+    /// directory: `quant_config.json` selects the QLoRA loader.
+    fn load_adapter(&mut self, dir: &str) -> PyResult<()> {
+        let p = std::path::Path::new(dir);
+        if p.join(t4_models::QUANT_CONFIG_FILE).exists() {
+            r(t4_models::qlora::load_qlora_adapter(&mut self.lm, dir))
+        } else {
+            r(t4_models::lora::load_lora_adapter(&mut self.lm, dir))
+        }
     }
 
     // ---- QLoRA --------------------------------------------------------------
@@ -781,6 +823,7 @@ impl PyModel {
                     alpha,
                     target_modules: targets.unwrap_or_default(),
                     seed,
+                    dropout: 0.0,
                 },
                 double_quant,
             },
@@ -866,7 +909,7 @@ impl PyTokenizer {
                 path.display()
             )));
         }
-        let tok = r(RTokenizer::from_file(path.to_str().unwrap_or_default()))?;
+        let tok = r(RTokenizer::from_model_dir(dir))?;
         Ok(PyTokenizer { tok })
     }
 }
@@ -901,6 +944,108 @@ impl PyTokenizer {
     fn vocab_size(&self) -> usize {
         self.tok.vocab_size()
     }
+
+    /// `bos_token` id, if the checkpoint defines one.
+    #[getter]
+    fn bos_token_id(&self) -> Option<i64> {
+        self.tok.bos_token_id()
+    }
+
+    /// `eos_token` id, if the checkpoint defines one.
+    #[getter]
+    fn eos_token_id(&self) -> Option<i64> {
+        self.tok.eos_token_id()
+    }
+
+    /// `pad_token` id, if the checkpoint defines one.
+    #[getter]
+    fn pad_token_id(&self) -> Option<i64> {
+        self.tok.pad_token_id()
+    }
+
+    /// `unk_token` id, if the checkpoint defines one.
+    #[getter]
+    fn unk_token_id(&self) -> Option<i64> {
+        self.tok.unk_token_id()
+    }
+
+    /// The special-token map (token string → id).
+    fn special_tokens_map<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let d = pyo3::types::PyDict::new(py);
+        for (k, v) in self.tok.special_tokens_map() {
+            d.set_item(k, v)?;
+        }
+        Ok(d)
+    }
+
+    /// The checkpoint's chat template source, if any.
+    #[getter]
+    fn chat_template(&self) -> Option<String> {
+        self.tok.chat_template().map(|s| s.to_string())
+    }
+
+    /// Render messages through the model's chat template (or the built-in
+    /// fallback) to a prompt string. `messages` is a list of
+    /// `{"role": ..., "content": ...}` dicts.
+    #[pyo3(signature = (messages, add_generation_prompt=false))]
+    fn apply_chat_template(
+        &self,
+        messages: &Bound<'_, PyAny>,
+        add_generation_prompt: bool,
+    ) -> PyResult<String> {
+        let msgs = parse_messages(messages)?;
+        r(self.tok.apply_chat_template(&msgs, add_generation_prompt))
+    }
+
+    /// Encode a conversation for supervised fine-tuning. Returns
+    /// `(input_ids, labels)`; labels use -100 outside assistant turns
+    /// when `assistant_only=True`.
+    #[pyo3(signature = (messages, max_len=2048, assistant_only=true, train_on_eos=true))]
+    fn encode_chat(
+        &self,
+        messages: &Bound<'_, PyAny>,
+        max_len: usize,
+        assistant_only: bool,
+        train_on_eos: bool,
+    ) -> PyResult<(Vec<i64>, Vec<i64>)> {
+        let msgs = parse_messages(messages)?;
+        let chat = r(self
+            .tok
+            .encode_chat(&msgs, max_len, assistant_only, train_on_eos))?;
+        Ok((chat.input_ids, chat.labels))
+    }
+
+    /// Encode with optional BOS/EOS wrapping.
+    #[pyo3(signature = (text, add_bos=false, add_eos=false))]
+    fn encode_special(&self, text: &str, add_bos: bool, add_eos: bool) -> PyResult<Vec<i64>> {
+        r(self.tok.encode_special(text, add_bos, add_eos))
+    }
+}
+
+/// Parse a Python list of `{role, content}` dicts.
+fn parse_messages(obj: &Bound<'_, PyAny>) -> PyResult<Vec<ChatMessage>> {
+    let list = obj
+        .downcast::<PyList>()
+        .map_err(|_| PyValueError::new_err("messages must be a list of {role, content} dicts"))?;
+    let mut out = Vec::with_capacity(list.len());
+    for m in list.iter() {
+        let d = m
+            .downcast::<pyo3::types::PyDict>()
+            .map_err(|_| PyValueError::new_err("each message must be a dict with role/content"))?;
+        let role: String = d
+            .get_item("role")?
+            .ok_or_else(|| PyValueError::new_err("message missing role"))?
+            .extract()?;
+        let content: String = d
+            .get_item("content")?
+            .ok_or_else(|| PyValueError::new_err("message missing content"))?
+            .extract()?;
+        out.push(ChatMessage::new(role, content));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -917,6 +1062,10 @@ struct PyTrainer {
     config: TrainerConfig,
     tokenizer: RTokenizer,
     seq_len: usize,
+    train_conversations: Option<Vec<t4_data::Conversation>>,
+    eval_conversations: Option<Vec<t4_data::Conversation>>,
+    packing: bool,
+    resume_dir: Option<String>,
 }
 
 fn parse_training_mode(s: &str) -> PyResult<TrainingMode> {
@@ -960,6 +1109,83 @@ fn get_usize(d: &Bound<'_, pyo3::types::PyDict>, key: &str, default: usize) -> P
         }
         None => Ok(default),
     }
+}
+
+/// Parse a Python dataset argument: a path (JSONL/JSON), a list of
+/// conversation dicts, or a single conversation dict.
+fn parse_dataset(obj: &Bound<'_, PyAny>) -> PyResult<Vec<t4_data::Conversation>> {
+    if let Ok(path) = obj.extract::<String>() {
+        return r(t4_data::read_conversations(&path));
+    }
+    let as_conv = |value: &Bound<'_, PyAny>| -> PyResult<t4_data::Conversation> {
+        let dict = value.downcast::<pyo3::types::PyDict>().map_err(|_| {
+            PyValueError::new_err("dataset items must be conversation dicts with a 'messages' list")
+        })?;
+        let mut messages = Vec::new();
+        if let Some(msgs) = dict.get_item("messages")? {
+            let list = msgs.downcast::<pyo3::types::PyList>().map_err(|_| {
+                PyValueError::new_err("'messages' must be a list of {role, content} dicts")
+            })?;
+            for m in list.iter() {
+                let md = m.downcast::<pyo3::types::PyDict>().map_err(|_| {
+                    PyValueError::new_err("each message must be a dict with role/content")
+                })?;
+                let role: String = md
+                    .get_item("role")?
+                    .ok_or_else(|| PyValueError::new_err("message is missing 'role'"))?
+                    .extract()?;
+                let content: String = md
+                    .get_item("content")?
+                    .ok_or_else(|| PyValueError::new_err("message is missing 'content'"))?
+                    .extract()?;
+                messages.push(ChatMessage::new(role, content));
+            }
+        } else if let (Some(p), Some(a)) = (dict.get_item("prompt")?, dict.get_item("response")?) {
+            if let Some(sys) = dict.get_item("system")? {
+                messages.push(ChatMessage::new("system", sys.extract::<String>()?));
+            }
+            messages.push(ChatMessage::new("user", p.extract::<String>()?));
+            messages.push(ChatMessage::new("assistant", a.extract::<String>()?));
+        } else {
+            return Err(PyValueError::new_err(
+                "dataset item needs 'messages' or 'prompt'/'response'",
+            ));
+        }
+        Ok(t4_data::Conversation { messages })
+    };
+    if let Ok(list) = obj.downcast::<pyo3::types::PyList>() {
+        let mut out = Vec::with_capacity(list.len());
+        for item in list.iter() {
+            out.push(as_conv(&item)?);
+        }
+        if out.is_empty() {
+            return Err(PyValueError::new_err("dataset list is empty"));
+        }
+        return Ok(out);
+    }
+    Ok(vec![as_conv(obj)?])
+}
+
+/// Copy the v1.0.2 alias keys (`per_device_train_batch_size`,
+/// `num_train_epochs`, ...) onto the canonical config keys when the
+/// canonical key is absent, so both vocabularies work.
+fn normalize_config(d: &Bound<'_, pyo3::types::PyDict>) -> PyResult<()> {
+    for (alias, key) in [
+        ("per_device_train_batch_size", "batch_size"),
+        ("gradient_accumulation_steps", "gradient_accumulation"),
+        ("num_train_epochs", "epochs"),
+        ("lr_scheduler_type", "schedule"),
+        ("eval_steps", "eval_every_steps"),
+        ("max_seq_len", "seq_len"),
+        ("max_seq_length", "seq_len"),
+    ] {
+        if let Some(v) = d.get_item(alias)? {
+            if d.get_item(key)?.is_none() {
+                d.set_item(key, v)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl PyTrainer {
@@ -1064,45 +1290,200 @@ impl PyTrainer {
         cfg.adam_beta2 = get_f64(d, "adam_beta2", 0.999)?;
         cfg.adam_eps = get_f64(d, "adam_eps", 1e-8)?;
         cfg.weight_decay = get_f64(d, "weight_decay", 0.01)?;
+        cfg.assistant_only_loss = match d.get_item("assistant_only_loss")? {
+            Some(v) if !v.is_none() => v.extract::<bool>().map_err(|_| {
+                PyValueError::new_err("config['assistant_only_loss'] must be a bool")
+            })?,
+            _ => false,
+        };
+        cfg.gradient_checkpointing = match d.get_item("gradient_checkpointing")? {
+            Some(v) if !v.is_none() => v.extract::<bool>().map_err(|_| {
+                PyValueError::new_err("config['gradient_checkpointing'] must be a bool")
+            })?,
+            _ => false,
+        };
+        cfg.eval_every_steps = match d.get_item("eval_every_steps")? {
+            Some(v) if !v.is_none() => Some(v.extract::<usize>().map_err(|_| {
+                PyValueError::new_err("config['eval_every_steps'] must be an integer or None")
+            })?),
+            _ => None,
+        };
+        cfg.early_stopping_patience = match d.get_item("early_stopping_patience")? {
+            Some(v) if !v.is_none() => Some(v.extract::<usize>().map_err(|_| {
+                PyValueError::new_err(
+                    "config['early_stopping_patience'] must be an integer or None",
+                )
+            })?),
+            _ => None,
+        };
+        cfg.ignore_index = match d.get_item("ignore_index")? {
+            Some(v) if !v.is_none() => v
+                .extract::<i64>()
+                .map_err(|_| PyValueError::new_err("config['ignore_index'] must be an integer"))?,
+            _ => -100,
+        };
+        cfg.train_on_eos = match d.get_item("train_on_eos")? {
+            Some(v) if !v.is_none() => v
+                .extract::<bool>()
+                .map_err(|_| PyValueError::new_err("config['train_on_eos'] must be a bool"))?,
+            _ => true,
+        };
+        cfg.max_seq_length = Some(get_usize(d, "seq_len", 64)?);
+        cfg.save_total_limit = match d.get_item("save_total_limit")? {
+            Some(v) if !v.is_none() => Some(v.extract::<usize>().map_err(|_| {
+                PyValueError::new_err("config['save_total_limit'] must be an integer or None")
+            })?),
+            _ => None,
+        };
         Ok(cfg)
     }
+
+    /// Build supervised batches from conversations through the tokenizer's
+    /// chat template. `assistant_only` controls label masking; `packing`
+    /// concatenates conversations into fixed blocks with segment ids.
+    fn supervised_batches(
+        &self,
+        conversations: &[t4_data::Conversation],
+        assistant_only: bool,
+    ) -> PyResult<Vec<TrainingBatch>> {
+        let samples = r(t4_data::tokenize_conversations(
+            conversations,
+            &self.tokenizer,
+            self.seq_len,
+            assistant_only,
+            self.config.train_on_eos,
+        ))?;
+        let pad = self.tokenizer.pad_token_id().unwrap_or(0);
+        let batches = if self.packing {
+            let (blocks, dropped) = r(t4_data::pack_supervised(&samples, self.seq_len))?;
+            if dropped > 0 {
+                // Padding-free packing may drop a tail shorter than a block.
+            }
+            r(t4_data::make_supervised_batches(
+                &blocks,
+                self.config.batch_size,
+                self.config.seed,
+                pad,
+            ))?
+        } else {
+            r(t4_data::make_supervised_batches(
+                &samples,
+                self.config.batch_size,
+                self.config.seed,
+                pad,
+            ))?
+        };
+        if batches.is_empty() {
+            return Err(PyValueError::new_err(format!(
+                "the dataset produced no batches at batch_size {} / seq_len {}",
+                self.config.batch_size, self.seq_len
+            )));
+        }
+        Ok(batches
+            .into_iter()
+            .map(|b| TrainingBatch::from_supervised(&b))
+            .collect())
+    }
+}
+
+fn run_dict<'py>(
+    py: Python<'py>,
+    run: &t4_trainer::TrainingRun,
+) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    let d = pyo3::types::PyDict::new(py);
+    d.set_item("steps_done", run.steps_done)?;
+    d.set_item("global_step", run.global_step)?;
+    let epoch_losses: Vec<f64> = run.epoch_losses.clone();
+    d.set_item("epoch_losses", epoch_losses)?;
+    d.set_item("last_loss", run.last_loss())?;
+    d.set_item("num_micro_batches", run.micro_losses.len())?;
+    let ckpts: Vec<String> = run
+        .checkpoints
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    d.set_item("checkpoints", ckpts)?;
+    d.set_item(
+        "resumed_from",
+        run.resumed_from.as_ref().map(|p| p.display().to_string()),
+    )?;
+    d.set_item("cancelled", run.cancelled)?;
+    let eval: Vec<(usize, f64)> = run.eval_losses.clone();
+    d.set_item("eval_losses", eval)?;
+    let m = &run.metrics;
+    d.set_item("tokens_processed", m.tokens_processed)?;
+    d.set_item("elapsed_secs", m.elapsed_secs)?;
+    d.set_item("tokens_per_sec", m.avg_tokens_per_sec)?;
+    d.set_item("steps_per_sec", m.avg_steps_per_sec)?;
+    d.set_item("peak_memory_bytes", m.peak_memory_bytes)?;
+    d.set_item("final_grad_norm", m.final_grad_norm)?;
+    Ok(d)
 }
 
 #[pymethods]
 impl PyTrainer {
-    /// `TrainerEngine(model, config=None, **kw)` — the config vocabulary
-    /// mirrors `t4_trainer::TrainerConfig` (mode, epochs, batch_size,
-    /// gradient_accumulation, learning_rate, schedule, warmup_steps,
-    /// max_grad_norm, checkpoint_every_steps, auto_recovery, max_steps,
-    /// seed, optimizer, adam_beta1/2, adam_eps, weight_decay) plus
-    /// `seq_len` (the token-block length the dataset packs to).
+    /// `Trainer(model, train_dataset=None, eval_dataset=None, config=None,
+    /// **kwargs)` — accepts the v1.0.2 keyword surface
+    /// (`per_device_train_batch_size`, `gradient_accumulation_steps`,
+    /// `num_train_epochs`, `learning_rate`, `max_seq_length`,
+    /// `gradient_checkpointing`, `assistant_only_loss`, ...) and the older
+    /// positional config dict / `mode=` style unchanged.
     #[new]
-    #[pyo3(signature = (model, config=None, **kwargs))]
+    #[pyo3(signature = (model, train_dataset=None, eval_dataset=None, config=None, **kwargs))]
     fn new(
         py: Python<'_>,
         model: Py<PyModel>,
+        train_dataset: Option<&Bound<'_, PyAny>>,
+        eval_dataset: Option<&Bound<'_, PyAny>>,
         config: Option<&Bound<'_, pyo3::types::PyDict>>,
         kwargs: Option<&Bound<'_, pyo3::types::PyDict>>,
     ) -> PyResult<PyTrainer> {
         let d = Self::merged_config(config, kwargs, py)?;
-        let cfg = Self::build_config(&d)?;
+        let mut train_conversations = None;
+        if let Some(td) = train_dataset {
+            // Legacy: Trainer(model, {"mode": ...}) — a dict is a config.
+            if let Ok(cfg) = td.downcast::<pyo3::types::PyDict>() {
+                for (k, v) in cfg.iter() {
+                    d.set_item(k, v)?;
+                }
+            } else {
+                train_conversations = Some(parse_dataset(td)?);
+            }
+        }
+        let eval_conversations = match eval_dataset {
+            Some(ed) => Some(parse_dataset(ed)?),
+            None => None,
+        };
+        normalize_config(&d)?;
+        let mut cfg = Self::build_config(&d)?;
+        // A quantized base without an explicit mode is a QLoRA run (its
+        // checkpoints carry quant_config.json and resume correctly).
+        if d.get_item("mode")?.is_none() && model.borrow(py).lm.has_qlora() {
+            cfg.mode = TrainingMode::Qlora;
+        }
         let seq_len = get_usize(&d, "seq_len", 64)?;
-        // The tokenizer comes from the model's directory (the data
-        // pipeline needs it).
+        let packing = match d.get_item("packing")? {
+            Some(v) if !v.is_none() => v
+                .extract::<bool>()
+                .map_err(|_| PyValueError::new_err("config['packing'] must be a bool"))?,
+            _ => false,
+        };
         let tokenizer = {
             let m = model.borrow(py);
-            PyTokenizer::from_model_dir(&m.dir)? // raises FileNotFoundError with the path
+            PyTokenizer::from_model_dir(&m.dir)?
         };
-        let tok = tokenizer.tok;
-        // Validate the config up front (the same surface the Rust door has).
         Trainer::new(cfg.clone())
             .validate()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(PyTrainer {
             model: std::cell::RefCell::new(model),
             config: cfg,
-            tokenizer: tok,
+            tokenizer: tokenizer.tok,
             seq_len,
+            train_conversations,
+            eval_conversations,
+            packing,
+            resume_dir: None,
         })
     }
 
@@ -1121,36 +1502,95 @@ impl PyTrainer {
         d.set_item("warmup_steps", self.config.warmup_steps)?;
         d.set_item("max_grad_norm", self.config.max_grad_norm)?;
         d.set_item("seq_len", self.seq_len)?;
+        d.set_item("assistant_only_loss", self.config.assistant_only_loss)?;
+        d.set_item("gradient_checkpointing", self.config.gradient_checkpointing)?;
+        d.set_item("eval_every_steps", self.config.eval_every_steps)?;
+        d.set_item("packing", self.packing)?;
         Ok(d)
     }
 
-    /// Train on a JSONL dataset (`{"text": ...}` records): tokenize →
-    /// pack into `seq_len` blocks → batch → the full engine loop.
-    /// Returns a summary dict (steps, epoch losses, checkpoint paths).
-    #[pyo3(signature = (jsonl_path, out_dir=None))]
+    /// Train. With no argument, uses the `train_dataset` passed to the
+    /// constructor (the v1.0.2 workflow); with a path it reads that
+    /// dataset (conversational JSONL/JSON, or the older `{"text": ...}`
+    /// JSONL). Returns the run summary dict with loss curves, metrics and
+    /// checkpoint paths.
+    #[pyo3(signature = (dataset=None, out_dir=None))]
     fn train<'py>(
         &self,
         py: Python<'py>,
-        jsonl_path: &str,
+        dataset: Option<&Bound<'_, PyAny>>,
         out_dir: Option<&str>,
     ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
-        let records = r(read_jsonl(jsonl_path))?;
-        if records.is_empty() {
-            return Err(PyValueError::new_err(format!(
-                "{jsonl_path} holds no records"
-            )));
+        let conversations = match dataset {
+            Some(d) => {
+                // A path may be conversational (preferred) or the legacy
+                // text-only JSONL; try conversations first and fall back.
+                if let Ok(path) = d.extract::<String>() {
+                    t4_data::read_conversations(&path).ok()
+                } else {
+                    Some(parse_dataset(d)?)
+                }
+            }
+            None => self.train_conversations.clone(),
+        };
+        let out_dir = out_dir.map(|s| s.to_string()).or_else(|| {
+            self.resume_dir.as_ref().and_then(|p| {
+                std::path::Path::new(p)
+                    .parent()
+                    .map(|p| p.display().to_string())
+            })
+        });
+        let out_dir = out_dir.as_deref();
+
+        if let Some(convs) = conversations {
+            let train_batches = self.supervised_batches(&convs, self.config.assistant_only_loss)?;
+            let eval_batches = match &self.eval_conversations {
+                Some(ev) => self.supervised_batches(ev, self.config.assistant_only_loss)?,
+                None => Vec::new(),
+            };
+            let trainer = Trainer::new(self.config.clone());
+            let model = self.model.borrow_mut();
+            let mut m = model.borrow_mut(py);
+            let run = r(trainer.train_supervised_with_eval(
+                &mut m.lm,
+                &train_batches,
+                &eval_batches,
+                out_dir,
+                &mut |_| t4_trainer::TrainControl::Continue,
+            ))?;
+            drop(m);
+            drop(model);
+            return run_dict(py, &run);
         }
-        let seqs = r(tokenize_records(&records, &self.tokenizer))?;
+
+        // Legacy text-only JSONL path (backwards compatible).
+        let path = match dataset {
+            Some(d) => d.extract::<String>().map_err(|_| {
+                PyValueError::new_err(
+                    "train(): pass a dataset path, a conversation list, or set train_dataset",
+                )
+            })?,
+            None => {
+                return Err(PyValueError::new_err(
+                    "train(): no dataset — pass one to train() or train_dataset=",
+                ))
+            }
+        };
+        let records = r(t4_data::read_jsonl(&path))?;
+        if records.is_empty() {
+            return Err(PyValueError::new_err(format!("{path} holds no records")));
+        }
+        let seqs = r(t4_data::tokenize_records(&records, &self.tokenizer))?;
         let sep = self.tokenizer.token_to_id("Ġ");
-        let packed = r(pack_blocks(&seqs, self.seq_len, sep))?;
-        let batches = r(make_batches(
+        let packed = r(t4_data::pack_blocks(&seqs, self.seq_len, sep))?;
+        let batches = r(t4_data::make_batches(
             &packed,
             self.config.batch_size,
             self.config.seed,
         ))?;
         if batches.is_empty() {
             return Err(PyValueError::new_err(format!(
-                "no {}-token blocks from {jsonl_path}",
+                "no {}-token blocks from {path}",
                 self.seq_len
             )));
         }
@@ -1159,24 +1599,67 @@ impl PyTrainer {
         let m = model.borrow(py);
         let run = r(trainer.train(&m.lm, &batches, out_dir))?;
         drop(m);
+        drop(model);
+        run_dict(py, &run)
+    }
+
+    /// Save the trained model: the adapter directory when LoRA/QLoRA
+    /// adapters are injected, otherwise a full HF safetensors directory.
+    fn save_model(&self, py: Python<'_>, dir: &str) -> PyResult<()> {
+        let model = self.model.borrow();
+        let m = model.borrow(py);
+        if m.lm.has_qlora() {
+            r(t4_models::qlora::save_qlora_adapter(&m.lm, dir))
+        } else if m.lm.has_lora() {
+            r(t4_models::lora::save_lora_adapter(&m.lm, dir))
+        } else {
+            r(t4_models::export::to_safetensors(&m.lm, dir).map(|_| ()))
+        }
+    }
+
+    /// Load an adapter directory (PEFT layout) into the wrapped model.
+    fn load_adapter(&self, py: Python<'_>, dir: &str) -> PyResult<()> {
+        let model = self.model.borrow_mut();
+        let mut m = model.borrow_mut(py);
+        let adapter = std::path::Path::new(dir).join(t4_models::ADAPTER_MODEL_FILE);
+        if !adapter.exists() {
+            return Err(PyValueError::new_err(format!(
+                "{dir} has no {}",
+                t4_models::ADAPTER_MODEL_FILE
+            )));
+        }
+        if std::path::Path::new(dir)
+            .join(t4_models::QUANT_CONFIG_FILE)
+            .exists()
+        {
+            r(t4_models::qlora::load_qlora_adapter(&mut m.lm, dir))
+        } else {
+            r(t4_models::lora::load_lora_adapter(&mut m.lm, dir))
+        }
+    }
+
+    /// Validate a checkpoint directory and mark it for the next `train()`
+    /// call's auto-recovery. Returns `{step, mode, files, bytes}`.
+    fn resume_from_checkpoint<'py>(
+        &mut self,
+        py: Python<'py>,
+        dir: &str,
+    ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let info = r(t4_trainer::validate_checkpoint(std::path::Path::new(dir)))?;
+        self.resume_dir = Some(dir.to_string());
         let d = pyo3::types::PyDict::new(py);
-        d.set_item("steps_done", run.steps_done)?;
-        d.set_item("global_step", run.global_step)?;
-        let epoch_losses: Vec<f64> = run.epoch_losses.clone();
-        d.set_item("epoch_losses", epoch_losses)?;
-        d.set_item("last_loss", run.last_loss())?;
-        d.set_item("num_micro_batches", run.micro_losses.len())?;
-        let ckpts: Vec<String> = run
-            .checkpoints
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
-        d.set_item("checkpoints", ckpts)?;
-        d.set_item(
-            "resumed_from",
-            run.resumed_from.as_ref().map(|p| p.display().to_string()),
-        )?;
+        d.set_item("step", info.step)?;
+        d.set_item("mode", info.mode)?;
+        d.set_item("files", info.files)?;
+        d.set_item("bytes", info.bytes)?;
         Ok(d)
+    }
+
+    /// The tokenizer used for the dataset pipeline.
+    fn tokenizer(&self) -> PyResult<PyTokenizer> {
+        Ok(PyTokenizer {
+            tok: self.tokenizer.clone(),
+        })
     }
 }
 
