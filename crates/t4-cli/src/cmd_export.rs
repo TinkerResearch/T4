@@ -20,7 +20,9 @@ pub fn run(args: &[String]) -> Result<()> {
     if let Some(adapter_dir) = flags.get("adapter") {
         // QLoRA adapter directories carry quant_config.json; plain LoRA
         // ones do not.
-        let is_qlora = std::path::Path::new(&format!("{adapter_dir}/quant_config.json")).exists();
+        let is_qlora = std::path::Path::new(adapter_dir)
+            .join("quant_config.json")
+            .exists();
         if is_qlora {
             t4_models::qlora::load_qlora_adapter(&mut model, adapter_dir)?;
             let r = t4_models::qlora::merge_qlora(&mut model)?;
@@ -52,10 +54,14 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         "safetensors" => {
             let r = t4_models::export::to_safetensors(&model, out)?;
+            let tok = t4_models::export::copy_tokenizer(model_dir, out)?;
             println!(
                 "exported {out}: {} tensors, {} parameters, {} tensor bytes, config.json \
-                 written (a HF directory; reloads through t4_models::from_pretrained)",
-                r.tensors, r.parameters, r.tensor_bytes
+                 written{} (a HF directory; reloads through t4_models::from_pretrained)",
+                r.tensors,
+                r.parameters,
+                r.tensor_bytes,
+                if tok { " + tokenizer.json" } else { "" }
             );
             Ok(())
         }

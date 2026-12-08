@@ -24,6 +24,7 @@
 
 pub mod block;
 pub mod config;
+pub mod demo;
 pub mod export;
 pub mod gpt;
 pub mod hub;
@@ -36,7 +37,9 @@ pub mod vlm;
 
 pub use block::TransformerBlock;
 pub use config::HF_ARCHS;
-pub use export::{from_gguf, gguf_name_to_hf, to_gguf, to_safetensors, ExportKind, ExportReport};
+pub use export::{
+    copy_tokenizer, from_gguf, gguf_name_to_hf, to_gguf, to_safetensors, ExportKind, ExportReport,
+};
 pub use gpt::{GptBlock, GptCausalLM};
 pub use hub::{
     default_cache_root, looks_like_repo_id, repo_dir_name, resolve_repo, resolve_repo_in_cache,

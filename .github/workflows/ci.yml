@@ -23,6 +23,29 @@ jobs:
       - name: Tests
         run: cargo test --workspace
 
+  desktop:
+    name: Desktop (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux windowing dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev
+      - name: Build CLI and Studio
+        run: cargo build --locked -p t4-cli -p t4-studio
+      - name: Studio tests (offscreen UI render)
+        run: cargo test --locked -p t4-studio
+      - name: Headless end-to-end self-test
+        run: cargo run --locked -p t4-studio -- --selftest
+
   python:
     name: Python bindings
     runs-on: ubuntu-latest

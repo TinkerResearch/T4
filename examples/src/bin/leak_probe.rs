@@ -12,14 +12,41 @@ use t4_models::{Architecture, CausalLM, LlamaCausalLM, ModelConfig};
 use t4_optim::{AdamW, Optimizer};
 use t4_tensor::Tensor;
 
+#[cfg(target_os = "linux")]
 fn rss_mb() -> f64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return -1.0;
+    };
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb: f64 = rest.trim().trim_end_matches(" kB").parse().unwrap();
-            return kb / 1024.0;
+            if let Ok(kb) = rest.trim().trim_end_matches(" kB").parse::<f64>() {
+                return kb / 1024.0;
+            }
         }
     }
+    -1.0
+}
+
+#[cfg(target_os = "macos")]
+fn rss_mb() -> f64 {
+    let pid = std::process::id().to_string();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output();
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .parse::<f64>()
+            .map(|kb| kb / 1024.0)
+            .unwrap_or(-1.0),
+        Err(_) => -1.0,
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rss_mb() -> f64 {
+    // Windows has no std-only RSS query; the probe still runs and prints
+    // -1 for the metric instead of failing.
     -1.0
 }
 

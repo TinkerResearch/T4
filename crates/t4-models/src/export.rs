@@ -109,10 +109,12 @@ pub fn to_safetensors(model: &CausalLM, dir: &str) -> Result<ExportReport> {
         tensors.push((name, t));
     }
     let config = cfg.to_hf_json()?;
-    let cfg_path = format!("{dir}/config.json");
-    std::fs::write(&cfg_path, &config).map_err(|e| Error::Io(format!("{cfg_path}: {e}")))?;
-    let weights_path = format!("{dir}/model.safetensors");
-    write_file(&weights_path, &tensors, None)?;
+    let out = std::path::Path::new(dir);
+    let cfg_path = out.join("config.json");
+    std::fs::write(&cfg_path, &config)
+        .map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
+    let weights_path = out.join("model.safetensors");
+    write_file(&weights_path.to_string_lossy(), &tensors, None)?;
     Ok(ExportReport {
         format: ExportKind::Safetensors,
         path: dir.to_string(),
@@ -123,6 +125,39 @@ pub fn to_safetensors(model: &CausalLM, dir: &str) -> Result<ExportReport> {
             .map(|v| v.as_object().map(|o| o.len()).unwrap_or(0))
             .unwrap_or(0),
     })
+}
+
+/// Copy tokenizer artifacts from a source model directory into an exported
+/// Hugging Face directory.
+///
+/// A fine-tuned checkpoint is not usable without its tokenizer, so the
+/// export paths call this after [`to_safetensors`]. Missing source files
+/// are skipped (a checkpoint may legitimately ship no tokenizer); an
+/// unreadable or unwritable file is an error. Returns true when
+/// `tokenizer.json` was copied.
+pub fn copy_tokenizer(src_dir: &str, out_dir: &str) -> Result<bool> {
+    const FILES: [&str; 5] = [
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "vocab.json",
+        "merges.txt",
+    ];
+    let src = std::path::Path::new(src_dir);
+    let out = std::path::Path::new(out_dir);
+    std::fs::create_dir_all(out).map_err(|e| Error::Io(format!("{}: {e}", out.display())))?;
+    let mut copied_tokenizer = false;
+    for name in FILES {
+        let from = src.join(name);
+        if !from.is_file() {
+            continue;
+        }
+        let to = out.join(name);
+        std::fs::copy(&from, &to)
+            .map_err(|e| Error::Io(format!("{} -> {}: {e}", from.display(), to.display())))?;
+        copied_tokenizer |= name == "tokenizer.json";
+    }
+    Ok(copied_tokenizer)
 }
 
 // ---------------------------------------------------------------------------
@@ -237,7 +272,10 @@ pub fn to_gguf(model: &CausalLM, path: &str, name: &str, f16: bool) -> Result<Ex
     // ---- llama.cpp metadata vocabulary (the llama architecture) ----
     w.add_metadata("general.architecture", GgufValue::Str("llama".into()))?;
     w.add_metadata("general.name", GgufValue::Str(name.to_string()))?;
-    w.add_metadata("general.version", GgufValue::Str("0.1.0".into()))?;
+    w.add_metadata(
+        "general.version",
+        GgufValue::Str(env!("CARGO_PKG_VERSION").into()),
+    )?;
     w.add_metadata(
         "general.file_type",
         GgufValue::U32(if f16 { 1 } else { 0 }), // MOSTLY_F16 / ALL_F32

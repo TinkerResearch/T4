@@ -4,6 +4,13 @@
 ran on that GPU. Nothing below is claimed from the dev sandbox (which has
 no GPU). The runtime capability logic itself is tested CPU-side.
 
+**v1.0.1 release note (2026-12-08):** the desktop release adds Windows,
+macOS and Linux builds of T4 Studio. The CUDA loader now opens
+`nvcuda.dll`, `libcuda.dylib` or `libcuda.so.1` with `libloading`, so
+the same binary works on all three platforms and still falls back to
+the CPU engine when no driver is present. No GPU was available for this
+release either; the table below is unchanged.
+
 **v1.0.0 release note (2026-12-07):** released and validated on a
 CPU-only machine — the entire "Verified with T4?" column remains
 *not yet*. No GPU was available for this release; the audit in

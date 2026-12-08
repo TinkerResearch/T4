@@ -213,6 +213,38 @@ pub struct TrainingRun {
     pub checkpoints: Vec<PathBuf>,
     /// The checkpoint auto-recovery resumed from, if any.
     pub resumed_from: Option<PathBuf>,
+    /// True when a progress callback asked the loop to stop early (the
+    /// weights and the final checkpoint are still saved).
+    pub cancelled: bool,
+}
+
+/// Live progress emitted by [`Trainer::train_with_callback`], once per
+/// micro-batch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrainProgress {
+    /// 1-based epoch of the micro-batch just processed.
+    pub epoch: usize,
+    /// Configured epoch count.
+    pub epochs: usize,
+    /// Global micro-batch count (including any resumed prefix).
+    pub micro_step: usize,
+    /// Planned micro-batches for the whole run.
+    pub total_micros: usize,
+    /// Optimizer updates completed before this micro-batch.
+    pub optimizer_step: usize,
+    /// Planned optimizer updates for the whole run.
+    pub total_steps: usize,
+    /// Loss of the micro-batch just processed.
+    pub loss: f64,
+    /// Wall-clock seconds since the training call started.
+    pub elapsed_secs: f64,
+}
+
+/// What the training loop should do after a progress callback returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrainControl {
+    Continue,
+    Stop,
 }
 
 impl TrainingRun {
@@ -313,11 +345,57 @@ impl Trainer {
         // generic over the Adam-family surface.
         match self.config.optimizer {
             OptimizerKind::AdamW => {
-                self.train_with::<AdamW>(model, batches, out_dir, adapter_mode, None)
+                self.train_with::<AdamW>(model, batches, out_dir, adapter_mode, None, &mut |_| {
+                    TrainControl::Continue
+                })
             }
-            OptimizerKind::AdamW8Bit => {
-                self.train_with::<AdamW8Bit>(model, batches, out_dir, adapter_mode, None)
-            }
+            OptimizerKind::AdamW8Bit => self.train_with::<AdamW8Bit>(
+                model,
+                batches,
+                out_dir,
+                adapter_mode,
+                None,
+                &mut |_| TrainControl::Continue,
+            ),
+        }
+    }
+
+    /// Train like [`Trainer::train`], reporting every micro-batch to
+    /// `on_progress` and stopping early when it returns [`TrainControl::Stop`].
+    ///
+    /// The callback runs on the training thread; it must not block. A
+    /// stopped run still writes its final checkpoint and returns the
+    /// weights trained so far (`TrainingRun::cancelled` is true).
+    pub fn train_with_callback<F>(
+        &self,
+        model: &CausalLM,
+        batches: &[Tensor],
+        out_dir: Option<&str>,
+        mut on_progress: F,
+    ) -> Result<TrainingRun>
+    where
+        F: FnMut(&TrainProgress) -> TrainControl,
+    {
+        self.validate()?;
+        let adapter_mode = self.validate_mode(model)?;
+        self.validate_batches(batches)?;
+        match self.config.optimizer {
+            OptimizerKind::AdamW => self.train_with::<AdamW>(
+                model,
+                batches,
+                out_dir,
+                adapter_mode,
+                None,
+                &mut on_progress,
+            ),
+            OptimizerKind::AdamW8Bit => self.train_with::<AdamW8Bit>(
+                model,
+                batches,
+                out_dir,
+                adapter_mode,
+                None,
+                &mut on_progress,
+            ),
         }
     }
 
@@ -360,12 +438,22 @@ impl Trainer {
         let adapter_mode = self.validate_mode(model)?;
         self.validate_batches(batches)?;
         match self.config.optimizer {
-            OptimizerKind::AdamW => {
-                self.train_with::<AdamW>(model, batches, out_dir, adapter_mode, Some(group))
-            }
-            OptimizerKind::AdamW8Bit => {
-                self.train_with::<AdamW8Bit>(model, batches, out_dir, adapter_mode, Some(group))
-            }
+            OptimizerKind::AdamW => self.train_with::<AdamW>(
+                model,
+                batches,
+                out_dir,
+                adapter_mode,
+                Some(group),
+                &mut |_| TrainControl::Continue,
+            ),
+            OptimizerKind::AdamW8Bit => self.train_with::<AdamW8Bit>(
+                model,
+                batches,
+                out_dir,
+                adapter_mode,
+                Some(group),
+                &mut |_| TrainControl::Continue,
+            ),
         }
     }
 
@@ -501,6 +589,7 @@ impl Trainer {
         out_dir: Option<&str>,
         adapter_mode: bool,
         sync: Option<&dyn GradientSyncer>,
+        on_progress: &mut dyn FnMut(&TrainProgress) -> TrainControl,
     ) -> Result<TrainingRun> {
         let world = sync.map(|s| s.world_size()).unwrap_or(1);
         // ---- parameters (deduplicated: a tied lm_head shares the embedding —
@@ -549,7 +638,11 @@ impl Trainer {
             epoch_losses: Vec::new(),
             checkpoints: Vec::new(),
             resumed_from: None,
+            cancelled: false,
         };
+        let started = std::time::Instant::now();
+        let total_micros = batches.len().saturating_mul(self.config.epochs);
+        let mut cancelled = false;
         let mut micro_total = 0usize;
         let mut step = 0usize;
         if let Some(dir) = out_dir {
@@ -640,6 +733,21 @@ impl Trainer {
                 micro_total += 1;
                 epoch_micros_here += 1;
 
+                let progress = TrainProgress {
+                    epoch: epoch + 1,
+                    epochs: self.config.epochs,
+                    micro_step: micro_total,
+                    total_micros,
+                    optimizer_step: step,
+                    total_steps,
+                    loss: value,
+                    elapsed_secs: started.elapsed().as_secs_f64(),
+                };
+                if on_progress(&progress) == TrainControl::Stop {
+                    cancelled = true;
+                    break 'training;
+                }
+
                 if micro_total % accum == 0 {
                     do_step(
                         &mut optimizer,
@@ -701,8 +809,9 @@ impl Trainer {
         }
 
         // A final checkpoint when the run made progress past the last save
-        // (so `out_dir` always ends holding the trained state).
-        if step > start_step && last_saved_step != Some(step) {
+        // (so `out_dir` always ends holding the trained state). A cancelled
+        // run saves too: the weights trained so far are the deliverable.
+        if (step > start_step || cancelled) && last_saved_step != Some(step) {
             if let Some(dir) = out_dir {
                 let state = self.state_for(step, micro_total, &run, optimizer.lr(), batches.len());
                 let dir = save_checkpoint_dir(Path::new(dir), step);
@@ -715,6 +824,7 @@ impl Trainer {
         run.global_step = step;
         run.checkpoints = checkpoints;
         run.epoch_losses = epoch_means(&run.micro_losses, batches.len());
+        run.cancelled = cancelled;
         Ok(run)
     }
 
@@ -882,7 +992,7 @@ pub fn latest_checkpoint(root: &Path) -> Option<PathBuf> {
         };
         if let Some(suffix) = name.strip_prefix("checkpoint-") {
             if let Ok(step) = suffix.parse::<usize>() {
-                if best.as_ref().map_or(true, |(b, _)| step > *b) {
+                if best.as_ref().is_none_or(|(b, _)| step > *b) {
                     best = Some((step, path));
                 }
             }
@@ -1925,5 +2035,45 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn progress_callback_reports_and_can_stop() {
+        let batches = toy_batches(4, 2, 8, 64);
+        let cfg = TrainerConfig {
+            mode: TrainingMode::FullFinetuning,
+            epochs: 3,
+            batch_size: 2,
+            gradient_accumulation: 2,
+            learning_rate: 1e-2,
+            schedule: LrSchedule::Constant,
+            warmup_steps: 0,
+            max_grad_norm: Some(1.0),
+            ..Default::default()
+        };
+        let model = t4_models::CausalLM::Llama(
+            LlamaCausalLM::new(&toy_config(64), 3, t4_core::DType::F64).unwrap(),
+        );
+
+        let mut seen = Vec::new();
+        let run = Trainer::new(cfg)
+            .train_with_callback(&model, &batches, None, |p| {
+                seen.push((p.epoch, p.micro_step, p.loss));
+                if seen.len() == 3 {
+                    TrainControl::Stop
+                } else {
+                    TrainControl::Continue
+                }
+            })
+            .unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].0, 1);
+        assert_eq!(seen[2].1, 3);
+        assert_eq!(seen[2].2, run.micro_losses[2]);
+        assert!(run.cancelled);
+        assert_eq!(run.micro_losses.len(), 3);
+        // The callback stops before the second optimizer step; the first
+        // window (2 micros) still updated the weights.
+        assert_eq!(run.steps_done, 1);
     }
 }

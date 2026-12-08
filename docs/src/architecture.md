@@ -13,7 +13,7 @@ graph, design decisions, training-step data flow). Summary:
   backward with accumulation; Phase 8: recompute-in-backward
   checkpointing and the flash-attention node; single-threaded by
   design until Phase 9.
-- **t4-cuda** — dlopen driver layer; capability gating; buffers, pinned
+- **t4-cuda** — runtime driver loading via `libloading`; capability gating; buffers, pinned
   memory.
 - **t4-kernels** — CUDA C++ kernel registry + nvcc/CMake build.
 - **t4-memory** — pools, stats, peak/fragmentation metrics.

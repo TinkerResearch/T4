@@ -1,5 +1,85 @@
 # Changelog
 
+## 1.0.1 (2026-12-08)
+
+The desktop release: T4 gets a native Studio, a zero-download demo, and
+installers for all three desktop platforms.
+
+### Added
+
+- **T4 Studio (`crates/t4-studio`)** — a native desktop app built on
+  `eframe`/`egui` (OpenGL, no webview, no local server, no telemetry).
+  Overview, Fine-tune, Export and Settings pages; in-app file browser;
+  live loss chart drawn from the real per-batch losses; colour-coded log
+  console; progress, ETA and throughput; cooperative stop that still
+  saves the trained weights; persisted JSON settings. The fine-tune
+  worker is the same `t4-trainer` code path as the CLI.
+- **`Trainer::train_with_callback`** — per-micro-batch `TrainProgress`
+  and a `TrainControl::{Continue, Stop}` return, so any front-end can
+  report live progress and cancel without killing the process.
+  `TrainingRun::cancelled` records a cooperative stop; the final
+  checkpoint is still written.
+- **`t4 demo`** — writes a real, tiny Qwen2-shaped checkpoint
+  (`config.json`, `model.safetensors`, `tokenizer.json`) plus a JSONL
+  dataset, so the CLI and the Studio are usable with no download and no
+  account.
+- **Demo modules** — `t4_models::demo` (checkpoint writer, unit-norm
+  layernorms) and `t4_data::demo` (corpus/JSONL writer), shared by the
+  CLI, the Studio and the tests.
+- **Installers** — `scripts/install.sh` (Linux/macOS) and
+  `scripts/install.ps1` (Windows). Release builds, a Linux desktop
+  entry + SVG icon, a macOS `T4 Studio.app` bundle, a Windows Start Menu
+  shortcut, user-PATH wiring, optional Python install, and
+  `--uninstall`/`-Uninstall` (plus `--purge`/`-Purge`).
+- **Tokenizer-aware export** — `t4_models::export::copy_tokenizer`
+  copies `tokenizer.json`, `tokenizer_config.json`,
+  `special_tokens_map.json`, `vocab.json` and `merges.txt` into
+  safetensors exports. `t4 train` (full mode and `--export
+  safetensors`), `t4 export --format safetensors` and the Studio all use
+  it, so an exported directory reloads and generates without manual
+  copying.
+- **Three-OS CI matrix** — the desktop job builds and self-tests the
+  CLI and Studio on `ubuntu-latest`, `macos-latest` and
+  `windows-latest`, in addition to the existing CPU, Python and
+  benchmark jobs.
+- Offscreen UI tests: every Studio page is rendered into an
+  `egui::Context` in `cargo test`, and `t4-studio --selftest` runs a
+  full demo fine-tune + GGUF export headlessly.
+
+### Fixed
+
+- **Cross-platform CUDA loading** — the driver layer now uses
+  `libloading` and looks for `nvcuda.dll` (Windows), `libcuda.dylib`
+  (macOS) and `libcuda.so.1`/`libcuda.so` (Linux) instead of calling
+  `dlopen` with Linux-only names. CUDA remains optional and degrades to
+  the CPU engine with the same actionable error.
+- **Windows-safe paths** — model loading, safetensors export, the CLI
+  (`train`, `generate`, `export`) and the Studio build paths with
+  `Path::join` instead of `"{dir}/file"` strings.
+- **`leak_probe` on macOS/Windows** — RSS is read from `ps` on macOS and
+  the probe degrades to `-1` on Windows instead of panicking on
+  `/proc/self/status`.
+- **`t4-memory` test concurrency** — the shared global pool stats tests
+  are serialized with a mutex guard, removing order-dependent flakes.
+- **GGUF `general.version`** now reports `CARGO_PKG_VERSION` instead of
+  a hardcoded `0.1.0`.
+- Workspace MSRV raised to **1.85** (required by the desktop stack);
+  removed an unused workspace dependency entry.
+
+### Verified
+
+- `cargo build --workspace` and the full `cargo test --workspace` suite
+  (494 tests) pass on Linux (CPU, no NVIDIA driver).
+- `cargo build --release --locked -p t4-cli -p t4-studio` produces
+  `t4 1.0.1` and `t4-studio 1.0.1`; both binaries were exercised.
+- `cargo check --target x86_64-pc-windows-gnu` and
+  `cargo check --target aarch64-apple-darwin` pass for `t4-cli` and
+  `t4-studio`.
+- `scripts/install.sh` was run end to end into a temporary prefix
+  (install, desktop entry, icon, `--version`, uninstall).
+- `t4-studio --selftest` completes: demo checkpoint → LoRA fine-tune →
+  adapter → GGUF.
+
 ## 1.0.0 (2026-12-07)
 
 ### Added

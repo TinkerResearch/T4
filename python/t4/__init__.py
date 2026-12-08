@@ -3,7 +3,7 @@
 An independent LLM training acceleration framework implemented in Rust
 (tensors, autograd, CUDA layer) with native Python bindings.
 
-What actually works in this version (v1.0.0, Phases 1-12):
+What actually works in this version (v1.0.1, Phases 1-12):
     * ``Tensor`` — CPU tensor engine (broadcasting, matmul, softmax,
       reductions, f16/bf16 round-trips).
     * ``Var`` — reverse-mode automatic differentiation with
@@ -33,7 +33,7 @@ silent no-op; see IMPLEMENTATION_STATUS.md and ROADMAP.md):
       transports — each errors loudly at its own door with the reason.
 """
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 __rust_version__ = None  # filled after the native import below
 
 try:

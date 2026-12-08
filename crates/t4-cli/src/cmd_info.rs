@@ -14,7 +14,7 @@ pub fn run(_args: &[String]) -> Result<()> {
         _ => {
             println!("CUDA: not available on this machine (CPU backend active)");
             println!(
-                "      the CUDA layer is real (dlopen driver, contexts, buffers); the runtime \
+                "      the CUDA layer is real (runtime driver loading, contexts, buffers); the runtime \
                  kernels skip honestly without a driver — see docs/src/gpu-support-matrix.md"
             );
             Vec::new()

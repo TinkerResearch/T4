@@ -3,6 +3,7 @@
 - [Introduction](intro.md)
 - [Getting Started](getting-started.md)
 - [Installation](installation.md)
+- [T4 Studio (desktop app)](studio.md)
 - [The `t4` Command Line](cli.md)
 - [The Python API](python-api.md)
 - [Export: GGUF and safetensors](export.md)

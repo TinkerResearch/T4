@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! t4 info                                     — version, GPU probes, supported architectures
+//! t4 demo --out DIR                           — tiny trainable checkpoint + dataset
 //! t4 generate --model DIR --text "..."        — greedy generation through a local checkpoint
 //! t4 train --model DIR --data data.jsonl       — full / LoRA / QLoRA fine-tuning
 //! t4 export --model DIR --out model.gguf       — GGUF / HF-safetensors export
@@ -14,6 +15,7 @@
 //! exits non-zero — never a silent partial run.
 
 mod cmd_bench;
+mod cmd_demo;
 mod cmd_export;
 mod cmd_generate;
 mod cmd_info;
@@ -24,14 +26,17 @@ use std::process::ExitCode;
 
 use t4_core::Result;
 
-const USAGE: &str = "\
-t4 — Train Smarter. Train Faster. (v0.1.0)
-
+const USAGE: &str = concat!(
+    "t4 — Train Smarter. Train Faster. (v",
+    env!("CARGO_PKG_VERSION"),
+    ")\n",
+    "
 USAGE:
     t4 <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
     info        Environment report: version, GPU probes, supported architectures.
+    demo        Write a tiny trainable checkpoint + dataset (no downloads).
     generate    Greedy generation through a local checkpoint.
     train       Fine-tune a checkpoint (full / LoRA / QLoRA) on a JSONL dataset.
     export      Export a checkpoint to GGUF or a HF safetensors directory.
@@ -43,6 +48,10 @@ SUBCOMMANDS:
 COMMON FLAGS (subcommand-specific ones below):
     --model DIR        Local model directory (config.json + model.safetensors).
                        An \"org/name\" id resolves against the local HF cache.
+
+demo:
+    --out DIR           Output directory (default ./t4-demo).
+    --records N         Dataset records to write (default 120).
 
 generate:
     --text \"...\"       The prompt (needs the model's tokenizer.json).
@@ -74,7 +83,8 @@ export:
 
 bench:
     --sizes A,B,C      Matmul sizes to time (default 256,512).
-";
+"
+);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -93,6 +103,7 @@ fn main() -> ExitCode {
             return ExitCode::from(0);
         }
         "info" => cmd_info::run(&args[1..]),
+        "demo" => cmd_demo::run(&args[1..]),
         "generate" => cmd_generate::run(&args[1..]),
         "train" => cmd_train::run(&args[1..]),
         "export" => cmd_export::run(&args[1..]),

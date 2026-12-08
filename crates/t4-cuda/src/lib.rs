@@ -1,9 +1,12 @@
-//! `t4-cuda` — T4's CUDA integration layer (NVIDIA Driver API via dlopen).
+//! `t4-cuda` — T4's CUDA integration layer (NVIDIA Driver API, loaded
+//! dynamically).
 //!
 //! Design decisions:
 //!
-//! * **Dynamic loading.** `libcuda.so.1` is loaded with `dlopen` at runtime
-//!   and every driver symbol is resolved with `_v2` fallbacks. The crate
+//! * **Dynamic loading.** The platform driver library (`nvcuda.dll` on
+//!   Windows, `libcuda.dylib` on macOS, `libcuda.so.1` on Linux) is opened
+//!   at runtime and every driver symbol is resolved with `_v2` fallbacks.
+//!   The crate
 //!   *builds and runs on machines with no NVIDIA driver and no CUDA
 //!   toolkit* — everything then reports a clear, actionable error instead
 //!   of crashing or pretending a GPU exists.
