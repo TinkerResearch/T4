@@ -27,6 +27,8 @@ members = [
     "crates/t4-python",
     "crates/t4-cli",
     "crates/t4-studio",
+    "crates/t4-studio-api",
+    "crates/t4-studio-ui",
 ]
 
 [workspace.package]
@@ -50,6 +52,7 @@ t4-data = { path = "crates/t4-data", version = "1.0.2" }
 t4-distributed = { path = "crates/t4-distributed", version = "1.0.2" }
 t4-rl = { path = "crates/t4-rl", version = "1.0.2" }
 t4-export = { path = "crates/t4-export", version = "1.0.2" }
+t4-studio-api = { path = "crates/t4-studio-api", version = "1.0.2" }
 serde = { version = "1", features = ["derive"] }
 libloading = "0.8"
 # float_roundtrip: f64 JSON values must round-trip bit-exactly — the
@@ -58,5 +61,6 @@ libloading = "0.8"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 pyo3 = { version = "0.23", features = ["abi3-py38"] }
-eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
-egui = "0.29"
+tauri = { version = "2", features = [] }
+tauri-build = { version = "2", features = [] }
+tauri-plugin-dialog = "2"

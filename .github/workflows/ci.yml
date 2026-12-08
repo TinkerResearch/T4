@@ -14,6 +14,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: jetli/trunk-action@v0.5.1
+        with:
+          version: v0.22.2
+      - name: Build Studio frontend
+        run: cd crates/t4-studio-ui && trunk build --release --dist ../t4-studio/dist
+      - name: Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -33,15 +43,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      - uses: jetli/trunk-action@v0.5.1
+        with:
+          version: v0.22.2
+      - name: Build Studio frontend
+        run: cd crates/t4-studio-ui && trunk build --release --dist ../t4-studio/dist
       - name: Linux windowing dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev
       - name: Build CLI and Studio
         run: cargo build --locked -p t4-cli -p t4-studio
-      - name: Studio tests (offscreen UI render)
+      - name: Studio tests (headless backend)
         run: cargo test --locked -p t4-studio
       - name: Headless end-to-end self-test
         run: cargo run --locked -p t4-studio -- --selftest

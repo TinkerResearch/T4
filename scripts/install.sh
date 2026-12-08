@@ -10,8 +10,9 @@
 #   ./scripts/install.sh --python        # also pip-install the Python wheel
 #   ./scripts/install.sh --uninstall
 #
-# Requirements: Rust 1.85+ (https://rustup.rs) and a C toolchain. The
-# CUDA layer loads the NVIDIA driver at runtime, so CUDA is optional.
+# Requirements: Rust 1.88+ (https://rustup.rs), Trunk 0.22+ and a C
+# toolchain. The CUDA layer loads the NVIDIA driver at runtime, so CUDA is
+# optional.
 
 set -eu
 
@@ -97,6 +98,24 @@ TXT
 fi
 
 cd "$ROOT"
+
+if [ "$WITH_STUDIO" = 1 ]; then
+    if ! command -v trunk >/dev/null 2>&1; then
+        cat >&2 <<'TXT'
+trunk was not found. It builds the T4 Studio Leptos frontend:
+
+    cargo install trunk --locked --version 0.22.2
+
+Install it, then re-run this script (or pass --no-studio for the CLI only).
+TXT
+        exit 1
+    fi
+    if command -v rustup >/dev/null 2>&1; then
+        rustup target add wasm32-unknown-unknown >/dev/null 2>&1 || true
+    fi
+    step "Building the T4 Studio frontend"
+    (cd "$ROOT/crates/t4-studio-ui" && trunk build --release --dist ../t4-studio/dist)
+fi
 
 step "Building T4 $VERSION (release)"
 if [ "$WITH_STUDIO" = 1 ]; then

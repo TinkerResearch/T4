@@ -16,7 +16,7 @@ documentation lives in `docs/src/`.
 | CPU supervised QLoRA | ✅ end-to-end | `tests/integration/supervised.rs`, `tests/python_v102.py` |
 | Python bindings | ✅ v1.0.2 | abi3 wheel built + installed; smoke, model API and v1.0.2 workflow scripts pass |
 | CLI | ✅ v1.0.2 | `t4 demo` → conversational QLoRA → adapter export exercised |
-| Desktop app | ✅ v1.0.2 | `t4-studio --selftest`; offscreen UI tests |
+| Desktop app | ✅ v1.0.2 | Tauri 2 + Leptos (Rust/WASM); `t4-studio --selftest` |
 | CUDA runtime | ⚠️ implemented, **not executed** | streams/events, memory tracking, launch validation, GPU suite compile; no GPU/driver in this environment |
 | Real HF models | ✅ loader path, ⚠️ real-model run | Llama/Mistral/Qwen/GPT-2 load+forward tested on fixtures; no network model downloaded here |
 | CELL-3 integration | ⚠️ harness only | `examples/src/bin/cell3_finetune.rs`; the actual CELL-3 weights were not supplied, so no real run is claimed |

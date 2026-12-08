@@ -369,6 +369,8 @@ pub struct TrainProgress {
     pub total_steps: usize,
     /// Loss of the micro-batch just processed.
     pub loss: f64,
+    /// Latest validation loss, when an eval set was supplied.
+    pub eval_loss: Option<f64>,
     /// Wall-clock seconds since the training call started.
     pub elapsed_secs: f64,
     /// Learning rate used for the next optimizer step.
@@ -1225,6 +1227,7 @@ impl Trainer {
                     optimizer_step: step,
                     total_steps,
                     loss: value,
+                    eval_loss: eval_losses.last().map(|(_, v)| *v),
                     lr: optimizer.lr(),
                     grad_norm: last_grad_norm,
                     tokens_per_sec: tokens_processed as f64 / elapsed.max(1e-9),

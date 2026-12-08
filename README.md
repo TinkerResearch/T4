@@ -40,10 +40,11 @@ optional.
 
 **Desktop app:**
 ```bash
+cd crates/t4-studio-ui && trunk build --release --dist ../t4-studio/dist && cd ../..
 cargo run -p t4-studio
 ```
 
-Press **Create demo workspace** on the Overview page to get a real, tiny
+Press **Create demo workspace** on the Training page to get a real, tiny
 checkpoint and dataset with no download. Then pick LoRA, press Start, and watch
 the loss curve. See [docs/src/studio.md](docs/src/studio.md).
 

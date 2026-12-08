@@ -1,9 +1,9 @@
 //! The Studio's headless engine: model inspection, the fine-tuning job that
 //! runs on a worker thread, and checkpoint/GGUF export.
 //!
-//! Keeping this module free of egui makes the exact code the UI runs
-//! testable — [`selftest`] drives a full LoRA fine-tune of the demo
-//! checkpoint with no window at all.
+//! Keeping this module free of Tauri and UI code makes the exact code the
+//! frontend calls testable — [`selftest`] drives a full LoRA fine-tune of the
+//! demo checkpoint with no window at all.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,6 +76,10 @@ pub struct JobConfig {
     pub gradient_checkpointing: bool,
     pub packing: bool,
     pub compact_qlora: bool,
+    /// Fraction of supervised batches held out for validation (0.0 = none).
+    pub validation_split: f64,
+    /// Run the validation set every N optimizer steps when a split exists.
+    pub eval_every_steps: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -116,8 +120,13 @@ pub struct Progress {
     pub optimizer_step: usize,
     pub total_steps: usize,
     pub loss: f64,
+    pub eval_loss: Option<f64>,
+    pub learning_rate: f64,
+    pub grad_norm: Option<f64>,
     pub elapsed_secs: f64,
     pub tokens_per_sec: f64,
+    pub steps_per_sec: f64,
+    pub memory_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -128,6 +137,7 @@ pub struct RunSummary {
     pub final_loss: f64,
     pub best_loss: f64,
     pub epoch_losses: Vec<f64>,
+    pub eval_losses: Vec<(usize, f64)>,
     pub artifacts: Vec<String>,
     pub elapsed_secs: f64,
 }
@@ -173,12 +183,26 @@ pub fn spawn_training(
     tx: Sender<WorkerMsg>,
     cancel: std::sync::Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || match run_training(&cfg, &tx, &cancel) {
-        Ok(summary) => {
-            let _ = tx.send(WorkerMsg::Finished(summary));
-        }
-        Err(message) => {
-            let _ = tx.send(WorkerMsg::Failed(message));
+    spawn_training_controlled(cfg, tx, cancel, None)
+}
+
+/// Spawn with an optional pause flag. While it is set the worker blocks
+/// between micro-batches; clearing it resumes, setting `cancel` wakes it and
+/// stops at the next opportunity.
+pub fn spawn_training_controlled(
+    cfg: JobConfig,
+    tx: Sender<WorkerMsg>,
+    cancel: std::sync::Arc<AtomicBool>,
+    pause: Option<std::sync::Arc<AtomicBool>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        match run_training_controlled(&cfg, &tx, &cancel, pause.as_deref()) {
+            Ok(summary) => {
+                let _ = tx.send(WorkerMsg::Finished(summary));
+            }
+            Err(message) => {
+                let _ = tx.send(WorkerMsg::Failed(message));
+            }
         }
     })
 }
@@ -188,6 +212,15 @@ pub fn run_training(
     cfg: &JobConfig,
     tx: &Sender<WorkerMsg>,
     cancel: &AtomicBool,
+) -> Result<RunSummary, String> {
+    run_training_controlled(cfg, tx, cancel, None)
+}
+
+fn run_training_controlled(
+    cfg: &JobConfig,
+    tx: &Sender<WorkerMsg>,
+    cancel: &AtomicBool,
+    pause: Option<&AtomicBool>,
 ) -> Result<RunSummary, String> {
     let started = std::time::Instant::now();
 
@@ -307,6 +340,7 @@ pub fn run_training(
     let tokenizer = t4_models::Tokenizer::from_model_dir(Path::new(&cfg.model_dir)).map_err(err)?;
     let conversations = t4_data::read_conversations(&cfg.dataset_path);
     let mut supervised = Vec::new();
+    let mut eval_supervised = Vec::new();
     let mut batches = Vec::new();
     if let Ok(conversations) = &conversations {
         let samples = t4_data::tokenize_conversations(
@@ -349,6 +383,21 @@ pub fn run_training(
             .iter()
             .map(t4_trainer::TrainingBatch::from_supervised)
             .collect();
+        if cfg.validation_split > 0.0 && supervised.len() >= 2 {
+            let holdout = ((supervised.len() as f64 * cfg.validation_split).ceil() as usize)
+                .clamp(1, supervised.len() - 1);
+            eval_supervised = supervised.split_off(supervised.len() - holdout);
+            log(
+                tx,
+                started,
+                LogLevel::Info,
+                format!(
+                    "Validation split: {} train / {} held-out batches",
+                    supervised.len(),
+                    eval_supervised.len()
+                ),
+            );
+        }
     } else {
         let records = t4_data::read_jsonl(&cfg.dataset_path).map_err(err)?;
         let seqs = t4_data::tokenize_records(&records, &tokenizer).map_err(err)?;
@@ -427,6 +476,11 @@ pub fn run_training(
         assistant_only_loss: cfg.assistant_only_loss,
         gradient_checkpointing: cfg.gradient_checkpointing,
         max_seq_length: Some(cfg.seq_len),
+        eval_every_steps: if eval_supervised.is_empty() {
+            None
+        } else {
+            Some(cfg.eval_every_steps.max(1))
+        },
         ..Default::default()
     };
     let trainer = t4_trainer::Trainer::new(trainer_cfg);
@@ -434,6 +488,11 @@ pub fn run_training(
 
     stage(tx, "Training");
     let mut progress = |p: &t4_trainer::TrainProgress| {
+        while pause.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            && !cancel.load(Ordering::Relaxed)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         let _ = tx.send(WorkerMsg::Progress(Progress {
             epoch: p.epoch,
             epochs: p.epochs,
@@ -442,8 +501,13 @@ pub fn run_training(
             optimizer_step: p.optimizer_step,
             total_steps: p.total_steps,
             loss: p.loss,
+            eval_loss: p.eval_loss,
+            learning_rate: p.lr,
+            grad_norm: p.grad_norm,
             elapsed_secs: p.elapsed_secs,
             tokens_per_sec: p.tokens_per_sec,
+            steps_per_sec: p.steps_per_sec,
+            memory_bytes: p.memory_bytes,
         }));
         if cancel.load(Ordering::Relaxed) {
             t4_trainer::TrainControl::Stop
@@ -456,7 +520,7 @@ pub fn run_training(
             .train_supervised_with_eval(
                 &mut model,
                 &supervised,
-                &[],
+                &eval_supervised,
                 Some(cfg.output_dir.as_str()),
                 &mut progress,
             )
@@ -565,6 +629,7 @@ pub fn run_training(
         final_loss,
         best_loss,
         epoch_losses: run.epoch_losses,
+        eval_losses: run.eval_losses,
         artifacts,
         elapsed_secs: started.elapsed().as_secs_f64(),
     })
@@ -865,6 +930,8 @@ pub fn selftest() -> Result<String, String> {
         gradient_checkpointing: false,
         packing: false,
         compact_qlora: true,
+        validation_split: 0.0,
+        eval_every_steps: 1,
     };
     let (tx, _rx) = std::sync::mpsc::channel();
     let cancel = AtomicBool::new(false);

@@ -21,24 +21,34 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Desktop app (`crates/t4-studio`)
 
+Tauri 2 shell + a Leptos 0.6 WebAssembly frontend. The frontend is Rust
+(`crates/t4-studio-ui`), styled with CSS; there is no handwritten
+JavaScript or TypeScript and no JavaScript UI framework. Trunk emits the
+wasm-bindgen loader. Shared command/event types live in
+`crates/t4-studio-api`.
+
 ```bash
+cd crates/t4-studio-ui && trunk build --release --dist ../t4-studio/dist
 cargo run -p t4-studio                 # window
 cargo run -p t4-studio -- --selftest   # headless demo fine-tune + GGUF
-cargo test -p t4-studio                # includes offscreen UI render tests
+cargo test -p t4-studio                # backend command/unit tests
 ```
 
-- `eframe`/`egui` 0.29, glow backend, `default-features = false` plus
-  `glow`, `default_fonts`, `x11`, `wayland`. Do not add `winit/default`
-  as a workspace dependency feature (Cargo rejects slashes there).
-- UI code lives in `app.rs`; reusable widgets in `widgets.rs`; colors in
-  `theme.rs`; persisted settings in `settings.rs`; the worker-thread
-  pipeline in `pipeline.rs`. Keep rendering and training separate: the
-  worker sends `WorkerMsg`s, the UI drains them each frame.
-- `StudioApp::draw` is reachable from the crate's tests so they can render every
-  page into an offscreen `egui::Context`. Add a render test when adding a
-  page or a stateful widget.
-- The app must never block the UI thread on training, file dialogs, or
-  network (there are no network calls).
+- `cargo build` creates a minimal fallback `dist/index.html` when the
+  Leptos bundle is missing, so a clean checkout still compiles. Run
+  `trunk build` before launching to get the real UI.
+- Tauri commands live in `src/commands/`; live updates are emitted as
+  `t4://training-progress`, `t4://training-status`, `t4://log` and
+  `t4://*-changed` events. Keep training on the worker thread and never
+  block the UI thread on training or file dialogs.
+- The frontend shell is `t4-studio-ui/src/layouts/mod.rs`; pages are in
+  `pages/`, reusable widgets in `components/`, and typed invoke/listen
+  wrappers in `services.rs`. Add a page to `Page` in `state/mod.rs` and
+  to the sidebar in the shell.
+- Persisted settings are JSON in the platform config directory. The
+  backend owns the schema; the frontend mirrors it through `AppSettings`.
+- The app must never fake backend data. Unsupported hardware metrics are
+  labelled unavailable, not shown as zero.
 
 ## Demo workspace
 
@@ -75,4 +85,6 @@ fixture for the CLI, Studio and tests; keep it small (2 layers, hidden
   honors `TrainControl::Stop`; the final checkpoint is still written.
 - Safetensors exports copy the tokenizer via
   `t4_models::export::copy_tokenizer`; do not hand-roll the file list.
-- `t4-studio` is a binary crate; its tests live in the module files.
+- `t4-studio` is a binary crate backed by `t4-studio-api`; its tests live
+  in the module files. `t4-studio-ui` is a `cdylib` built by Trunk for
+  `wasm32-unknown-unknown`.
