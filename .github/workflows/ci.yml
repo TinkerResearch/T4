@@ -3,7 +3,12 @@ name: t4-ci
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   rust-cpu:
@@ -41,12 +46,15 @@ jobs:
         include:
           - os: ubuntu-latest
             platform: linux
+            arch: x64
             bundles: deb,appimage
           - os: macos-15-intel
             platform: macos
+            arch: x64
             bundles: dmg
           - os: windows-latest
             platform: windows
+            arch: x64
             bundles: nsis
     runs-on: ${{ matrix.os }}
     steps:
@@ -66,11 +74,27 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev patchelf libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev
       - name: Build CLI and Studio
-        run: cargo build --locked -p t4-cli -p t4-studio
+        run: cargo build --locked --release -p t4-cli -p t4-studio
       - name: Studio tests (headless backend)
         run: cargo test --locked -p t4-studio
       - name: Headless end-to-end self-test
-        run: cargo run --locked -p t4-studio -- --selftest
+        run: cargo run --locked --release -p t4-studio -- --selftest
+      - name: Stage CLI binary
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/t4-cli"
+          if [ -f target/release/t4 ]; then
+            cp target/release/t4 "$RUNNER_TEMP/t4-cli/t4-${{ matrix.platform }}-${{ matrix.arch }}"
+          fi
+          if [ -f target/release/t4.exe ]; then
+            cp target/release/t4.exe "$RUNNER_TEMP/t4-cli/t4-${{ matrix.platform }}-${{ matrix.arch }}.exe"
+          fi
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: t4-cli-${{ matrix.platform }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/t4-cli/*
+          if-no-files-found: error
       - name: Cache Tauri CLI
         id: tauri_cli
         uses: actions/cache@v4
@@ -91,7 +115,7 @@ jobs:
           tauriScript: cargo tauri
           args: --bundles ${{ matrix.bundles }}
           uploadWorkflowArtifacts: true
-          workflowArtifactNamePattern: t4-studio-[platform]-[arch]-[bundle]
+          workflowArtifactNamePattern: t4-studio-${{ matrix.platform }}-[arch]-[bundle]
 
   python:
     name: Python bindings
@@ -124,6 +148,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build -p t4-bench --release
       - run: ./target/release/t4-bench | head -5
+
+  release:
+    # Tagged builds are the public downloads: attach every artifact to the
+    # GitHub Release for the tag so users do not need a workflow run.
+    name: Attach artifacts to release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [desktop, python]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          fail_on_unmatched_files: true
 
   gpu-validation:
     # Phase 14: real hardware validation. Manual dispatch on a runner with
