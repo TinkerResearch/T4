@@ -10,9 +10,9 @@
 #   .\scripts\install.ps1 -Python         # also pip-install the Python package
 #   .\scripts\install.ps1 -Uninstall
 #
-# Requirements: Rust 1.85+ (https://rustup.rs), the MSVC build tools, and
-# an NVIDIA driver only if you want GPU acceleration. The CPU backend
-# needs no CUDA toolkit.
+# Requirements: Rust 1.88+ (https://rustup.rs), Trunk 0.22+, the MSVC
+# build tools, and an NVIDIA driver only if you want GPU acceleration. The
+# CPU backend needs no CUDA toolkit.
 
 [CmdletBinding()]
 param(
@@ -86,6 +86,28 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 
 Push-Location $Root
 try {
+    if (-not $NoStudio) {
+        if (-not (Get-Command trunk -ErrorAction SilentlyContinue)) {
+            Write-Host "trunk was not found. It builds the T4 Studio Leptos frontend:" -ForegroundColor Red
+            Write-Host ""
+            Write-Host "    cargo install trunk --locked --version 0.22.2"
+            Write-Host ""
+            Write-Host "Install it, then re-run this script (or pass -NoStudio for the CLI only)."
+            exit 1
+        }
+        if (Get-Command rustup -ErrorAction SilentlyContinue) {
+            & rustup target add wasm32-unknown-unknown | Out-Null
+        }
+        Write-Step "Building the T4 Studio frontend"
+        Push-Location (Join-Path $Root "crates\t4-studio-ui")
+        try {
+            & trunk build --release --dist ../t4-studio/dist
+            if ($LASTEXITCODE -ne 0) { throw "trunk build failed with exit code $LASTEXITCODE" }
+        } finally {
+            Pop-Location
+        }
+    }
+
     Write-Step "Building T4 $Version (release)"
     if ($NoStudio) {
         & cargo build --release --locked -p t4-cli

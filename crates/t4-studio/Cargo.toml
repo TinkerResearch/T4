@@ -16,14 +16,22 @@ path = "src/main.rs"
 t4-core = { workspace = true }
 t4-cuda = { workspace = true }
 t4-data = { workspace = true }
-t4-export = { workspace = true }
 t4-models = { workspace = true }
 t4-quant = { workspace = true }
 t4-trainer = { workspace = true }
+t4-studio-api = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-eframe = { workspace = true }
-egui = { workspace = true }
+libloading = { workspace = true }
+tauri = { workspace = true }
+tauri-plugin-dialog = { workspace = true }
+
+[build-dependencies]
+tauri-build = { workspace = true }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.59", features = ["Win32_System_Console", "Win32_System_SystemInformation"] }

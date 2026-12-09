@@ -65,7 +65,7 @@ Run `tests/gpu/cuda_validation.rs` on the target GPU to move a row to
 
 | Component | Version | Status |
 | --- | --- | --- |
-| Rust (MSRV declared) | 1.85 | CI uses stable (1.100.1 in this build) |
+| Rust (MSRV declared) | 1.88 | CI uses stable |
 | Python | >= 3.8 (abi3) | wheel built for cp38-abi3 manylinux_2_34 |
 | PyO3 | 0.23 | builds, tests pass |
 | CUDA toolkit | 12.x (nvcc) | not present in this environment |

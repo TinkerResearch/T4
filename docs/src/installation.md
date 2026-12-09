@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Rust 1.85+ (rustup recommended). No GPU or CUDA toolkit needed for
+- Rust 1.88+ (rustup recommended). No GPU or CUDA toolkit needed for
   the CPU build; an NVIDIA driver is used automatically when present.
 - Windows 10/11, macOS 11+, or a current Linux distribution. The Studio
   builds on all three; the CLI is portable Rust.
@@ -52,12 +52,14 @@ Rust installer for you. Install Rust from <https://rustup.rs> first.
 ## T4 Studio
 
 ```bash
+cd crates/t4-studio-ui && trunk build --release --dist ../t4-studio/dist && cd ../..
 cargo run -p t4-studio                 # the desktop app
 cargo run -p t4-studio -- --selftest   # headless end-to-end check
 ```
 
-See [T4 Studio](studio.md) for the guided workflow. The app is native
-(eframe/egui, OpenGL) — one window, no browser, no local server.
+See [T4 Studio](studio.md) for the guided workflow. The app is a Tauri 2
+window with a pure-Rust Leptos frontend — no JavaScript, Electron, or local
+HTTP server.
 
 ## Rust library
 

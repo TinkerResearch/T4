@@ -24,3 +24,6 @@ build/
 
 # Local scratch
 scratch/
+
+# Tauri generated ACL schemas
+crates/t4-studio/gen/

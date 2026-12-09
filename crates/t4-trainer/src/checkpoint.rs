@@ -71,6 +71,19 @@ fn checksum_file(path: &Path) -> Result<(u64, u64)> {
     Ok((bytes.len() as u64, fnv64(&bytes)))
 }
 
+/// Open an existing file for `sync_all`.
+///
+/// Windows' `FlushFileBuffers` requires a handle with write access, so a
+/// read-only `File::open` handle fails with `ERROR_ACCESS_DENIED` there.
+/// Checkpoints are always writable when we sync them, so ask for both.
+fn open_for_sync(path: &Path) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| Error::Io(format!("{}: {e}", path.display())))
+}
+
 fn fsync_tree(dir: &Path) -> Result<()> {
     for entry in std::fs::read_dir(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))? {
         let entry = entry.map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
@@ -78,9 +91,8 @@ fn fsync_tree(dir: &Path) -> Result<()> {
         if path.is_dir() {
             fsync_tree(&path)?;
         } else {
-            let f = std::fs::File::open(&path)
-                .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-            f.sync_all()
+            open_for_sync(&path)?
+                .sync_all()
                 .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
         }
     }
@@ -179,9 +191,8 @@ pub fn write_manifest(
     let path = dir.join("manifest.json");
     std::fs::write(&path, json).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     // Include the manifest itself in the fsync.
-    let f =
-        std::fs::File::open(&path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-    f.sync_all()
+    open_for_sync(&path)?
+        .sync_all()
         .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     let _ = total;
     Ok(())

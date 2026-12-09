@@ -1,0 +1,12 @@
+[package]
+name = "t4-studio-api"
+description = "Typed request/response models shared by the T4 Studio Tauri backend and Leptos UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde = { workspace = true }
