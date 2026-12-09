@@ -5,12 +5,12 @@ Python bindings included. Its own tensor engine, its own autograd, its own CUDA
 layer, all the way down — and a native desktop app for people who would rather
 not live in a terminal.
 
-**v1.0.2** makes the conversational QLoRA workflow real: Hugging Face
-tokenizer configs and chat templates, assistant-only loss masking,
-packed sequences with block-diagonal attention, gradient checkpointing,
-payload-only 4-bit storage, atomic checkpoints with integrity manifests,
-and the target Python API
-(`from_pretrained(..., quantization="nf4")` → `enable_lora` →
+**v1.0.3** is the T4 Studio UI/UX overhaul: a new T4 design system,
+grouped workspace navigation, dense model/dataset/experiment/checkpoint
+tables with contextual inspectors, a real training instrument, device
+monitor, log viewer and persistent settings. The engine, Python API and
+CLI are unchanged from v1.0.2, including the conversational QLoRA
+workflow (`from_pretrained(..., quantization="nf4")` → `enable_lora` →
 `Trainer(...).train()` → `save_model`). See [CHANGELOG.md](CHANGELOG.md).
 
 **Status honesty:** no NVIDIA GPU was available in the build environment.
@@ -33,7 +33,7 @@ tested end to end.
 ```
 
 Both scripts build release binaries, install them, and wire up a desktop entry
-or Start Menu shortcut. They need Rust 1.88+ from <https://rustup.rs>; CUDA is
+or Start Menu shortcut. They need Rust 1.94+ from <https://rustup.rs>; CUDA is
 optional.
 
 ## Get started
@@ -85,7 +85,7 @@ so the published releases carry the installers, CLI binaries and wheel.
 ```python
 import t4
 
-# v1.0.2 target workflow (CPU-validated; GPU path hardware-gated)
+# v1.0.2 workflow, preserved in v1.0.3 (CPU-validated; GPU path hardware-gated)
 model = t4.T4Model.from_pretrained("./model-dir", quantization="nf4")
 model.enable_lora(rank=8, alpha=16.0, dropout=0.05)
 

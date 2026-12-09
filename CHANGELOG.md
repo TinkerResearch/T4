@@ -1,3 +1,55 @@
+## 1.0.3 (2026-12-09)
+
+The T4 Studio UI/UX release. The engine, Python API and CLI are preserved;
+this release replaces the desktop frontend's generic dashboard composition
+with a purpose-built machine-learning workspace.
+
+### Added
+
+- **T4 design system** (`crates/t4-studio-ui/styles.css`): shared tokens for
+  surfaces, borders, text, accent, success/warning/error, spacing, type,
+  control dimensions, radii and transitions; dark-first with a light theme.
+- **Grouped application shell**: Workspace (Overview, Models, Datasets,
+  Training, Experiments), Tools (Evaluation, Checkpoints, Device Monitor,
+  Logs) and Application (Settings, About). Resizable, collapsible sidebar
+  with persisted width; breadcrumb top bar; global command palette.
+- **Contextual inspectors** for models, datasets, experiments, checkpoints
+  and evaluations, with real configuration and artifact metadata.
+- **Training instrument**: basic/advanced configuration, mode-aware LoRA and
+  QLoRA controls, schedule/recovery/validation settings, live loss chart,
+  step/epoch progress, throughput, memory and ETA, pause/resume/stop.
+- **Device monitor** with CUDA availability, per-GPU telemetry, host CPU/RAM
+  and explicit unavailable states; no fabricated zeroes.
+- **Log workspace** with severity filtering, search, pause, auto-scroll,
+  copy and clear.
+- **Persistent settings** for theme, sidebar, storage paths, training
+  defaults, logging and destructive-action confirmation.
+- **New T4 application icon and favicon** generated from the supplied T4
+  mark; the inline logo is shared by the shell, boot screen and About page.
+
+### Changed
+
+- Replaced the old dashboard with an engineering-focused Overview: active
+  run, workspace totals, recent experiments/checkpoints, hardware and
+  activity.
+- Models and datasets now use dense tables plus inspectors instead of large
+  cards; experiments and checkpoints expose duration, model and dataset
+  context added to the shared Studio API.
+- Training configuration exposes scheduler, warmup, evaluation cadence and
+  early-stopping patience that the v1.0.2 trainer already implemented.
+- Desktop application and workspace version are **1.0.3**; MSRV is Rust
+  **1.94** (required by Tauri 2.13).
+
+### Verified
+
+- `cargo check --workspace`, `cargo test --workspace`, `cargo fmt --all
+  -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+  pass.
+- The Leptos frontend builds with Trunk 0.22.2 and the Tauri window was
+  exercised under Xvfb (navigation, training configuration, empty states
+  and live monitor).
+- No GPU was available; CUDA status remains hardware-gated and unverified.
+
 ## 1.0.2 (2026-12-08)
 
 The GPU-readiness and Hugging Face compatibility release. The headline is

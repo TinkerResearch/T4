@@ -26,8 +26,6 @@
 //! `tests/reference_forward.py` reads this writer's output with an
 //! independent pure-NumPy reader.
 
-#![allow(clippy::chunks_exact_to_as_chunks)] // fixed-width byte decoding
-
 use std::collections::BTreeMap;
 
 use t4_core::{DType, Error, Result, Shape};

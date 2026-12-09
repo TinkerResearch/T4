@@ -12,8 +12,8 @@ lower level is never presented as a higher one:
 5. **End-to-end training validated** — a real pretrained model was
    fine-tuned and its adapter reloaded.
 
-**v1.0.2 environment:** Linux x86_64, 2 vCPU, no NVIDIA driver, no GPU,
-no CUDA toolkit, Rust 1.100.1, Python 3.12. Therefore every GPU row is at
+**v1.0.3 environment:** Linux x86_64, 2 vCPU, no NVIDIA driver, no GPU,
+no CUDA toolkit, Rust 1.94, Python 3.12. Therefore every GPU row is at
 **CUDA compiled at best**, and "CUDA compiled" itself was not verified
 here because `nvcc` was unavailable. No row claims level 4 or 5 on GPU.
 
@@ -65,7 +65,7 @@ Run `tests/gpu/cuda_validation.rs` on the target GPU to move a row to
 
 | Component | Version | Status |
 | --- | --- | --- |
-| Rust (MSRV declared) | 1.88 | CI uses stable |
+| Rust (MSRV declared) | 1.94 | CI uses stable |
 | Python | >= 3.8 (abi3) | wheel built for cp38-abi3 manylinux_2_34 |
 | PyO3 | 0.23 | builds, tests pass |
 | CUDA toolkit | 12.x (nvcc) | not present in this environment |

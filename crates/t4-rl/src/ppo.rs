@@ -242,7 +242,7 @@ pub fn ppo_loss(
             "ppo_loss: clip_eps must be > 0, got {clip_eps}"
         )));
     }
-    if !(vf_coef.is_finite() && vf_coef >= 0.0) || !(ent_coef.is_finite() && ent_coef >= 0.0) {
+    if !(vf_coef.is_finite() && vf_coef >= 0.0 && ent_coef.is_finite() && ent_coef >= 0.0) {
         return Err(Error::InvalidArgument(format!(
             "ppo_loss: vf_coef and ent_coef must be >= 0, got {vf_coef} / {ent_coef}"
         )));

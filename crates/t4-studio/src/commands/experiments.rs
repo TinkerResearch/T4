@@ -49,7 +49,13 @@ pub fn summary(exp: &Experiment) -> ExperimentSummary {
             .and_then(|n| n.to_str())
             .unwrap_or("model")
             .to_string(),
+        dataset_name: PathBuf::from(&exp.config.dataset_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("dataset")
+            .to_string(),
         steps: exp.steps,
+        elapsed_secs: exp.elapsed_secs,
     }
 }
 

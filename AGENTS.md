@@ -13,7 +13,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-- MSRV: Rust **1.88** (`rust-version` in the root `Cargo.toml`).
+- MSRV: Rust **1.94** (`rust-version` in the root `Cargo.toml`; Tauri 2.13 requires it).
 - Workspace version lives in `[workspace.package]`; all crates inherit it.
   Bump it there and in `python/pyproject.toml` + `python/t4/__init__.py`.
 - The CPU engine is the reference path. CUDA is optional and must always
@@ -43,8 +43,11 @@ cargo test -p t4-studio                # backend command/unit tests
   block the UI thread on training or file dialogs.
 - The frontend shell is `t4-studio-ui/src/layouts/mod.rs`; pages are in
   `pages/`, reusable widgets in `components/`, and typed invoke/listen
-  wrappers in `services.rs`. Add a page to `Page` in `state/mod.rs` and
-  to the sidebar in the shell.
+  wrappers in `services.rs`. Add a page to `Page` in `state.rs` and to
+  the sidebar in the shell.
+- All visual decisions live in `t4-studio-ui/styles.css` as tokens; pages
+  compose the shared panel/table/field/button classes. Do not invent
+  per-page colors, spacing or one-off controls.
 - Persisted settings are JSON in the platform config directory. The
   backend owns the schema; the frontend mirrors it through `AppSettings`.
 - The app must never fake backend data. Unsupported hardware metrics are

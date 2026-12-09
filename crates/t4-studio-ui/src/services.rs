@@ -82,3 +82,9 @@ pub fn storage_set(key: &str, value: &str) {
         let _ = storage.set_item(key, value);
     }
 }
+
+pub fn storage_get(key: &str) -> Option<String> {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|storage| storage.get_item(key).ok().flatten())
+}

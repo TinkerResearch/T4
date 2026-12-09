@@ -67,7 +67,15 @@ pub fn info_from_dir(dir: &Path) -> CheckpointInfo {
         .to_string();
     let path = dir.to_string_lossy().into_owned();
     let modified_ms = util::modified_ms(dir);
-    let experiment_id = experiments::find_by_output(&path).map(|e| e.id);
+    let experiment = experiments::find_by_output(&path);
+    let experiment_id = experiment.as_ref().map(|e| e.id.clone());
+    let model_name = experiment.as_ref().map(|e| {
+        Path::new(&e.config.model_dir)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("model")
+            .to_string()
+    });
     let manifest = std::fs::read_to_string(dir.join("manifest.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<t4_trainer::CheckpointManifest>(&raw).ok());
@@ -115,6 +123,7 @@ pub fn info_from_dir(dir: &Path) -> CheckpointInfo {
         bytes,
         modified_ms,
         experiment_id,
+        model_name,
         valid,
         error: if valid {
             None
@@ -149,6 +158,13 @@ pub fn validate_checkpoint(path: String) -> Result<CheckpointInfo, String> {
         bytes: info.bytes,
         modified_ms: util::modified_ms(&dir),
         experiment_id: experiments::find_by_output(&path).map(|e| e.id),
+        model_name: experiments::find_by_output(&path).map(|e| {
+            Path::new(&e.config.model_dir)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("model")
+                .to_string()
+        }),
         valid: true,
         error: None,
     })
