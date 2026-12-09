@@ -76,9 +76,11 @@ pip install ../target/wheels/t4-*.whl
 ```
 
 CI publishes downloadable build artifacts from every `t4-ci` run: Tauri
-bundles (`t4-studio-linux-*`, `t4-studio-macos-*`, `t4-studio-windows-*`) and
-the Python wheel (`t4-python-wheel`). Open the workflow run and use the
-**Artifacts** section.
+bundles (`t4-studio-linux-*`, `t4-studio-macos-*`, `t4-studio-windows-*`),
+the per-platform CLI binaries (`t4-cli-*`) and the Python wheel
+(`t4-python-wheel`). Open the workflow run and use the **Artifacts** section.
+A `v*` tag also runs CI and attaches every artifact to that GitHub Release,
+so the published releases carry the installers, CLI binaries and wheel.
 
 ```python
 import t4
