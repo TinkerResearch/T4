@@ -56,6 +56,15 @@ fn to_job(cfg: &TrainingConfig) -> Result<JobConfig, String> {
     if !(0.0..0.9).contains(&cfg.validation_split) {
         return Err("Validation split must be between 0% and 90%.".into());
     }
+    if !matches!(
+        cfg.scheduler.as_str(),
+        "linear_warmup" | "cosine" | "constant"
+    ) {
+        return Err(format!("Unknown learning-rate schedule: {}", cfg.scheduler));
+    }
+    if cfg.early_stopping_patience > 0 && cfg.validation_split <= 0.0 {
+        return Err("Early stopping needs a validation split above 0%.".into());
+    }
     if cfg.device != "cpu" {
         return Err(
             "CUDA training is not implemented in this build. The trainer runs on the CPU; \
@@ -111,7 +120,10 @@ fn to_job(cfg: &TrainingConfig) -> Result<JobConfig, String> {
         packing: cfg.packing,
         compact_qlora: cfg.compact_qlora,
         validation_split: cfg.validation_split,
-        eval_every_steps: 1,
+        eval_every_steps: cfg.eval_every_steps.max(1),
+        warmup_steps: cfg.warmup_steps,
+        scheduler: cfg.scheduler.clone(),
+        early_stopping_patience: cfg.early_stopping_patience,
     })
 }
 

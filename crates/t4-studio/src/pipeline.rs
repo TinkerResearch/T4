@@ -80,6 +80,12 @@ pub struct JobConfig {
     pub validation_split: f64,
     /// Run the validation set every N optimizer steps when a split exists.
     pub eval_every_steps: usize,
+    /// Warmup steps; 0 asks the trainer for its automatic value.
+    pub warmup_steps: usize,
+    /// `linear_warmup`, `cosine` or `constant`.
+    pub scheduler: String,
+    /// Stop after N validations without improvement; 0 disables it.
+    pub early_stopping_patience: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -452,14 +458,23 @@ fn run_training_controlled(
     let total_steps = (per_epoch * cfg.epochs)
         .div_ceil(cfg.grad_accum.max(1))
         .max(1);
+    let schedule = match cfg.scheduler.as_str() {
+        "cosine" => t4_trainer::LrSchedule::Cosine,
+        "constant" => t4_trainer::LrSchedule::Constant,
+        _ => t4_trainer::LrSchedule::LinearWarmup,
+    };
     let trainer_cfg = t4_trainer::TrainerConfig {
         mode: cfg.mode.training_mode(),
         epochs: cfg.epochs,
         batch_size: cfg.batch_size,
         gradient_accumulation: cfg.grad_accum,
         learning_rate: cfg.learning_rate,
-        schedule: t4_trainer::LrSchedule::LinearWarmup,
-        warmup_steps: (total_steps / 20).max(1),
+        schedule,
+        warmup_steps: if cfg.warmup_steps == 0 {
+            (total_steps / 20).max(1)
+        } else {
+            cfg.warmup_steps
+        },
         max_grad_norm: if cfg.max_grad_norm > 0.0 {
             Some(cfg.max_grad_norm)
         } else {
@@ -481,6 +496,8 @@ fn run_training_controlled(
         } else {
             Some(cfg.eval_every_steps.max(1))
         },
+        early_stopping_patience: (cfg.early_stopping_patience > 0)
+            .then_some(cfg.early_stopping_patience),
         ..Default::default()
     };
     let trainer = t4_trainer::Trainer::new(trainer_cfg);
@@ -754,6 +771,7 @@ pub struct ModelSummary {
     pub has_tokenizer: bool,
     pub has_adapter: bool,
     pub has_quant: bool,
+    pub dtype: Option<String>,
 }
 
 /// Read `config.json` and the directory's file sizes without loading weights.
@@ -846,6 +864,10 @@ pub fn inspect_model(dir: &str) -> Result<ModelSummary, String> {
         has_tokenizer,
         has_adapter: root.join("adapter_config.json").exists(),
         has_quant: root.join("quant_config.json").exists(),
+        dtype: v
+            .get("torch_dtype")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string()),
     })
 }
 
@@ -932,6 +954,9 @@ pub fn selftest() -> Result<String, String> {
         compact_qlora: true,
         validation_split: 0.0,
         eval_every_steps: 1,
+        warmup_steps: 0,
+        scheduler: "linear_warmup".into(),
+        early_stopping_patience: 0,
     };
     let (tx, _rx) = std::sync::mpsc::channel();
     let cancel = AtomicBool::new(false);

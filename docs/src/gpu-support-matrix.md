@@ -4,6 +4,11 @@
 ran on that GPU. Nothing below is claimed from the dev sandbox (which has
 no GPU). The runtime capability logic itself is tested CPU-side.
 
+**v1.0.3 release note (2026-12-09):** the Studio UI/UX release does not
+change the CUDA layer or the training backend. No GPU was available, so
+the verified column remains empty and every GPU row keeps the same
+hardware-gated status.
+
 **v1.0.2 release note (2026-12-08):** the desktop release adds Windows,
 macOS and Linux builds of T4 Studio. The CUDA loader now opens
 `nvcuda.dll`, `libcuda.dylib` or `libcuda.so.1` with `libloading`, so

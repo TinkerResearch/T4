@@ -1,6 +1,6 @@
-# Implementation status — T4 v1.0.2
+# Implementation status — T4 v1.0.3
 
-Last updated: 2026-12-08.
+Last updated: 2026-12-09.
 
 This is the single honest snapshot of what the repository ships and what it
 has actually verified. The phase plan lives in `ROADMAP.md`; user-facing
@@ -11,12 +11,12 @@ documentation lives in `docs/src/`.
 | Area | Status | Evidence |
 | --- | --- | --- |
 | Rust workspace | ✅ builds | `cargo build --workspace --all-targets` |
-| Test suite | ✅ 516 passed, 0 failed, 10 ignored | `cargo test --workspace` (ignored = GPU-only suite, never counted as passed) |
+| Test suite | ✅ all workspace tests pass, 0 failed, GPU-only ignored | `cargo test --workspace` (ignored = GPU-only suite, never counted as passed) |
 | Lints / format | ✅ clean | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` |
 | CPU supervised QLoRA | ✅ end-to-end | `tests/integration/supervised.rs`, `tests/python_v102.py` |
-| Python bindings | ✅ v1.0.2 | abi3 wheel built + installed; smoke, model API and v1.0.2 workflow scripts pass |
-| CLI | ✅ v1.0.2 | `t4 demo` → conversational QLoRA → adapter export exercised |
-| Desktop app | ✅ v1.0.2 | Tauri 2 + Leptos (Rust/WASM); `t4-studio --selftest` |
+| Python bindings | ✅ v1.0.2 API preserved | abi3 wheel built + installed; smoke, model API and v1.0.2 workflow scripts pass |
+| CLI | ✅ v1.0.2 surface preserved | `t4 demo` → conversational QLoRA → adapter export exercised |
+| Desktop app | ✅ v1.0.3 UI/UX | Tauri 2 + Leptos (Rust/WASM); new design system, shell, pages and inspectors; `t4-studio --selftest` |
 | CUDA runtime | ⚠️ implemented, **not executed** | streams/events, memory tracking, launch validation, GPU suite compile; no GPU/driver in this environment |
 | Real HF models | ✅ loader path, ⚠️ real-model run | Llama/Mistral/Qwen/GPT-2 load+forward tested on fixtures; no network model downloaded here |
 | CELL-3 integration | ⚠️ harness only | `examples/src/bin/cell3_finetune.rs`; the actual CELL-3 weights were not supplied, so no real run is claimed |
@@ -34,6 +34,22 @@ documentation lives in `docs/src/`.
 | 19. GPU memory optimization | ⚠️ PARTIAL | payload-only storage + gradient checkpointing + memory reporting implemented; actual VRAM savings unmeasured without a GPU. |
 | 20. CELL-3 integration | ⚠️ BLOCKED | workflow and synthetic smoke test implemented; actual CELL-3 model/tokenizer files were not provided, so the real run is not claimed. |
 | 21. Benchmarks/compatibility | ⚠️ PARTIAL | CPU benchmarks and compatibility matrix updated; CUDA-vs-CPU and VRAM numbers require hardware. |
+| 22. v1.0.3 desktop UI/UX | ✅ | T4 design system, grouped shell, dense tables and inspectors, training instrument, device monitor, log workspace and persistent settings. Frontend built with Trunk and exercised under Xvfb; no GPU. |
+
+## What v1.0.3 adds
+
+- A T4 design system with shared surface, border, text, accent, state,
+  spacing, type, control, radius and transition tokens.
+- A grouped, resizable application shell with a command palette, breadcrumb
+  top bar, persisted sidebar state and a global status bar.
+- Purpose-built Overview, Models, Datasets, Training, Experiments,
+  Evaluation, Checkpoints, Device Monitor, Logs, Settings and About pages.
+- Contextual inspectors that read real model configs, dataset previews,
+  experiment metrics and checkpoint manifests.
+- Training configuration for scheduler, warmup, evaluation cadence and
+  early stopping, with a live monitor driven by trainer events.
+- A new T4 application icon and favicon generated from the supplied mark.
+- The v1.0.2 engine, Python API, CLI and serialization formats are unchanged.
 
 ## What v1.0.2 adds
 

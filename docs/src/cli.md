@@ -9,7 +9,7 @@ failure prints the library's own honest error and exits non-zero.
 
 ```console
 $ t4 info
-t4 1.0.2 (rust engine, CPU reference backend)
+t4 1.0.3 (rust engine, CPU reference backend)
 CUDA: not available on this machine (CPU backend active)
 supported architectures (validated end to end): gpt, llama, mistral, qwen
 python: native extension t4_native (Tensor, Var, T4Model, Trainer) — `import t4` after `maturin develop`

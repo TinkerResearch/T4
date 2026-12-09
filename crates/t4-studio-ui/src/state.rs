@@ -1,4 +1,4 @@
-//! UI state shared through Leptos context.
+//! Application state shared through Leptos context.
 
 use leptos::*;
 use t4_studio_api::{AppSettings, LogEvent, SystemInfo, TrainingStatus};
@@ -6,111 +6,158 @@ use wasm_bindgen::JsValue;
 
 use crate::services::storage_set;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavGroup {
+    Workspace,
+    Tools,
+    Application,
+}
+
+impl NavGroup {
+    pub const ALL: [NavGroup; 3] = [NavGroup::Workspace, NavGroup::Tools, NavGroup::Application];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NavGroup::Workspace => "Workspace",
+            NavGroup::Tools => "Tools",
+            NavGroup::Application => "Application",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]
-    Dashboard,
+    Overview,
     Models,
     Datasets,
     Training,
     Experiments,
-    Checkpoints,
     Evaluation,
+    Checkpoints,
     Devices,
     Logs,
     Settings,
+    About,
 }
 
 impl Page {
-    pub const ALL: [Page; 10] = [
-        Page::Dashboard,
+    pub const ALL: [Page; 11] = [
+        Page::Overview,
         Page::Models,
         Page::Datasets,
         Page::Training,
         Page::Experiments,
-        Page::Checkpoints,
         Page::Evaluation,
+        Page::Checkpoints,
         Page::Devices,
         Page::Logs,
         Page::Settings,
+        Page::About,
     ];
+
+    pub fn group(self) -> NavGroup {
+        match self {
+            Page::Overview | Page::Models | Page::Datasets | Page::Training | Page::Experiments => {
+                NavGroup::Workspace
+            }
+            Page::Evaluation | Page::Checkpoints | Page::Devices | Page::Logs => NavGroup::Tools,
+            Page::Settings | Page::About => NavGroup::Application,
+        }
+    }
 
     pub fn slug(self) -> &'static str {
         match self {
-            Page::Dashboard => "dashboard",
+            Page::Overview => "overview",
             Page::Models => "models",
             Page::Datasets => "datasets",
             Page::Training => "training",
             Page::Experiments => "experiments",
-            Page::Checkpoints => "checkpoints",
             Page::Evaluation => "evaluation",
+            Page::Checkpoints => "checkpoints",
             Page::Devices => "devices",
             Page::Logs => "logs",
             Page::Settings => "settings",
+            Page::About => "about",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
-            Page::Dashboard => "Dashboard",
+            Page::Overview => "Overview",
             Page::Models => "Models",
             Page::Datasets => "Datasets",
             Page::Training => "Training",
             Page::Experiments => "Experiments",
-            Page::Checkpoints => "Checkpoints",
             Page::Evaluation => "Evaluation",
-            Page::Devices => "Devices",
+            Page::Checkpoints => "Checkpoints",
+            Page::Devices => "Device Monitor",
             Page::Logs => "Logs",
             Page::Settings => "Settings",
+            Page::About => "About T4",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Page::Dashboard => "Workspace overview, live hardware and recent activity.",
-            Page::Models => "Browse, import and inspect model checkpoints.",
-            Page::Datasets => "Validate JSONL/conversation data and preview samples.",
-            Page::Training => "Configure a run and watch loss, throughput and hardware live.",
-            Page::Experiments => "Every run, its configuration and its metrics.",
-            Page::Checkpoints => "Resumable trainer state and merged exports.",
-            Page::Evaluation => "Measure held-out loss and perplexity on real data.",
-            Page::Devices => "CPU, memory, CUDA and per-GPU telemetry.",
-            Page::Logs => "Streaming backend logs with search and severity filters.",
-            Page::Settings => "Directories, defaults, appearance and logging.",
+            Page::Overview => "Workspace state, the active run and the engine's live telemetry.",
+            Page::Models => {
+                "Local checkpoints with real configuration, tokenizer and adapter metadata."
+            }
+            Page::Datasets => {
+                "Validate JSONL or conversation data and inspect the exact training records."
+            }
+            Page::Training => {
+                "Configure a run and monitor loss, throughput and hardware while it trains."
+            }
+            Page::Experiments => "Every recorded run, its configuration, metrics and artifacts.",
+            Page::Evaluation => {
+                "Held-out cross-entropy and perplexity measured with the training tokenizer."
+            }
+            Page::Checkpoints => "Resumable trainer state and merged model exports.",
+            Page::Devices => "CPU, system memory, CUDA availability and per-GPU telemetry.",
+            Page::Logs => "The backend log stream with severity filters and search.",
+            Page::Settings => "Appearance, storage, training defaults and logging.",
+            Page::About => "Version, engine capabilities and the runtime behind this window.",
         }
     }
 
     pub fn icon(self) -> &'static str {
         match self {
-            Page::Dashboard => "dashboard",
+            Page::Overview => "overview",
             Page::Models => "box",
             Page::Datasets => "database",
             Page::Training => "activity",
             Page::Experiments => "flask",
-            Page::Checkpoints => "history",
             Page::Evaluation => "gauge",
+            Page::Checkpoints => "history",
             Page::Devices => "cpu",
             Page::Logs => "terminal",
             Page::Settings => "sliders",
+            Page::About => "info",
         }
     }
 
-    pub fn shortcut(self) -> &'static str {
+    pub fn shortcut(self) -> Option<&'static str> {
         match self {
-            Page::Dashboard => "⌘1",
-            Page::Models => "⌘2",
-            Page::Datasets => "⌘3",
-            Page::Training => "⌘4",
-            Page::Experiments => "⌘5",
-            Page::Checkpoints => "⌘6",
-            Page::Evaluation => "⌘7",
-            Page::Devices => "⌘8",
-            Page::Logs => "⌘9",
-            Page::Settings => "⌘0",
+            Page::Overview => Some("1"),
+            Page::Models => Some("2"),
+            Page::Datasets => Some("3"),
+            Page::Training => Some("4"),
+            Page::Experiments => Some("5"),
+            Page::Evaluation => Some("6"),
+            Page::Checkpoints => Some("7"),
+            Page::Devices => Some("8"),
+            Page::Logs => Some("9"),
+            Page::Settings => Some("0"),
+            Page::About => None,
         }
     }
 
     pub fn from_slug(slug: &str) -> Option<Page> {
+        if slug == "dashboard" {
+            return Some(Page::Overview);
+        }
         Page::ALL.into_iter().find(|p| p.slug() == slug)
     }
 }
@@ -149,7 +196,7 @@ pub struct AppCtx {
     pub status: RwSignal<TrainingStatus>,
     pub system: RwSignal<Option<SystemInfo>>,
     pub logs: RwSignal<Vec<LogEvent>>,
-    pub losses: RwSignal<Vec<f64>>,
+    pub losses: RwSignal<Vec<(usize, f64)>>,
     pub eval_losses: RwSignal<Vec<(usize, f64)>>,
     pub toasts: RwSignal<Vec<Toast>>,
     pub data_revision: RwSignal<u32>,
@@ -157,6 +204,12 @@ pub struct AppCtx {
     pub sidebar_collapsed: RwSignal<bool>,
     pub sidebar_width: RwSignal<f64>,
     pub startup_error: RwSignal<Option<String>>,
+    pub pending_model: RwSignal<Option<String>>,
+    pub pending_dataset: RwSignal<Option<String>>,
+    pub pending_eval_model: RwSignal<Option<String>>,
+    pub pending_eval_dataset: RwSignal<Option<String>>,
+    pub pending_experiment: RwSignal<Option<String>>,
+    pub pending_checkpoint: RwSignal<Option<String>>,
 }
 
 impl AppCtx {
@@ -166,7 +219,7 @@ impl AppCtx {
         Self {
             settings: create_rw_signal(settings),
             ready: create_rw_signal(false),
-            page: create_rw_signal(Page::Dashboard),
+            page: create_rw_signal(Page::Overview),
             status: create_rw_signal(TrainingStatus::default()),
             system: create_rw_signal(None),
             logs: create_rw_signal(Vec::new()),
@@ -178,18 +231,38 @@ impl AppCtx {
             sidebar_collapsed: create_rw_signal(collapsed),
             sidebar_width: create_rw_signal(width),
             startup_error: create_rw_signal(None),
+            pending_model: create_rw_signal(None),
+            pending_dataset: create_rw_signal(None),
+            pending_eval_model: create_rw_signal(None),
+            pending_eval_dataset: create_rw_signal(None),
+            pending_experiment: create_rw_signal(None),
+            pending_checkpoint: create_rw_signal(None),
         }
     }
 
     pub fn navigate(self, page: Page) {
         self.page.set(page);
         storage_set("t4.page", page.slug());
-        let mut settings = self.settings.get_untracked();
-        settings.last_page = page.slug().into();
-        self.settings.set(settings.clone());
-        spawn_local(async move {
-            let _ = crate::api::save_settings(settings).await;
-        });
+    }
+
+    pub fn train_with_model(self, path: String) {
+        self.pending_model.set(Some(path));
+        self.navigate(Page::Training);
+    }
+
+    pub fn train_with_dataset(self, path: String) {
+        self.pending_dataset.set(Some(path));
+        self.navigate(Page::Training);
+    }
+
+    pub fn evaluate_with_model(self, path: String) {
+        self.pending_eval_model.set(Some(path));
+        self.navigate(Page::Evaluation);
+    }
+
+    pub fn evaluate_with_dataset(self, path: String) {
+        self.pending_eval_dataset.set(Some(path));
+        self.navigate(Page::Evaluation);
     }
 
     pub fn toast(self, kind: ToastKind, message: impl Into<String>) {
@@ -235,7 +308,8 @@ pub fn format_bytes(n: u64) -> String {
         0..=1023 => format!("{n} B"),
         1024..=1_048_575 => format!("{:.1} KiB", n as f64 / 1024.0),
         1_048_576..=1_073_741_823 => format!("{:.1} MiB", n as f64 / 1_048_576.0),
-        _ => format!("{:.2} GiB", n as f64 / 1_073_741_824.0),
+        1_073_741_824..=1_099_511_627_775 => format!("{:.2} GiB", n as f64 / 1_073_741_824.0),
+        _ => format!("{:.2} TiB", n as f64 / 1_099_511_627_776.0),
     }
 }
 
@@ -280,6 +354,22 @@ pub fn format_number(n: u64) -> String {
     out.chars().rev().collect()
 }
 
+/// Compact parameter counts for dense tables: 124.4M, 1.21B.
+pub fn format_count(n: u64) -> String {
+    let f = n as f64;
+    if f >= 1e12 {
+        format!("{:.2}T", f / 1e12)
+    } else if f >= 1e9 {
+        format!("{:.2}B", f / 1e9)
+    } else if f >= 1e6 {
+        format!("{:.1}M", f / 1e6)
+    } else if f >= 1e3 {
+        format!("{:.1}K", f / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
 pub fn format_float(v: Option<f64>, places: usize) -> String {
     v.map(|v| format!("{v:.places$}"))
         .unwrap_or_else(|| "—".into())
@@ -290,9 +380,23 @@ pub fn format_ms(ms: Option<u64>) -> String {
         return "—".into();
     };
     let date = js_sys::Date::new(&JsValue::from_f64(ms as f64));
-    date.to_locale_string("en-GB", &JsValue::UNDEFINED)
-        .as_string()
-        .unwrap_or_else(|| format!("{ms}"))
+    let y = date.get_full_year();
+    let mo = date.get_month() + 1;
+    let d = date.get_date();
+    let h = date.get_hours();
+    let mi = date.get_minutes();
+    format!("{y}-{mo:02}-{d:02} {h:02}:{mi:02}")
+}
+
+pub fn format_clock(ms: u64) -> String {
+    let date = js_sys::Date::new(&JsValue::from_f64(ms as f64));
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        date.get_hours(),
+        date.get_minutes(),
+        date.get_seconds(),
+        date.get_milliseconds()
+    )
 }
 
 pub fn state_class(state: &str) -> &'static str {
@@ -317,6 +421,32 @@ pub fn state_label(state: &str) -> &'static str {
     }
 }
 
+pub fn mode_label(mode: &str) -> String {
+    match mode {
+        "lora" => "LoRA".into(),
+        "qlora" => "QLoRA".into(),
+        "full" => "Full fine-tune".into(),
+        other => other.to_string(),
+    }
+}
+
+pub fn mode_tone(mode: &str) -> &'static str {
+    match mode {
+        "lora" => "info",
+        "qlora" => "accent",
+        "full" => "warn",
+        _ => "muted",
+    }
+}
+
+pub fn dtype_label(dtype: &Option<String>) -> String {
+    dtype
+        .as_deref()
+        .map(|d| d.trim_start_matches("torch.").to_ascii_uppercase())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "unknown".into())
+}
+
 pub fn short_path(path: &str, max: usize) -> String {
     if path.chars().count() <= max {
         return path.to_string();
@@ -332,38 +462,34 @@ pub fn short_path(path: &str, max: usize) -> String {
     format!("…{tail}")
 }
 
-pub fn loss_points(data: &[f64], width: f64, height: f64) -> String {
-    if data.is_empty() {
-        return String::new();
+/// Decimate a long series so a chart stays fast without losing its shape.
+/// Each bucket keeps the last x and the mean y, so axes stay on real steps.
+pub fn decimate_points(points: &[(usize, f64)], max_points: usize) -> Vec<(f64, f64)> {
+    if max_points < 3 {
+        return points.iter().map(|(x, y)| (*x as f64, *y)).collect();
     }
-    let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &v in data {
-        if v.is_finite() {
-            min = min.min(v);
-            max = max.max(v);
+    if points.len() <= max_points {
+        return points.iter().map(|(x, y)| (*x as f64, *y)).collect();
+    }
+    let stride = (points.len() as f64 / max_points as f64).ceil() as usize;
+    let mut out = Vec::with_capacity(max_points);
+    for chunk in points.chunks(stride) {
+        let (x, sum, n) = chunk.iter().fold((0usize, 0.0, 0usize), |acc, (x, y)| {
+            if y.is_finite() {
+                (*x, acc.1 + y, acc.2 + 1)
+            } else {
+                acc
+            }
+        });
+        if n > 0 {
+            out.push((x as f64, sum / n as f64));
         }
     }
-    if !min.is_finite() || !max.is_finite() {
-        return String::new();
+    if let Some((x, y)) = points.last() {
+        let last = (*x as f64, *y);
+        if out.last().copied() != Some(last) {
+            out.push(last);
+        }
     }
-    let span = (max - min).max(1e-6);
-    let pad = 2.0;
-    let w = (width - pad * 2.0).max(1.0);
-    let h = (height - pad * 2.0).max(1.0);
-    let n = data.len();
-    data.iter()
-        .enumerate()
-        .filter(|(_, v)| v.is_finite())
-        .map(|(i, v)| {
-            let x = pad
-                + if n <= 1 {
-                    0.0
-                } else {
-                    i as f64 / (n - 1) as f64 * w
-                };
-            let y = pad + (1.0 - (v - min) / span) * h;
-            format!("{x:.1},{y:.1}")
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    out
 }

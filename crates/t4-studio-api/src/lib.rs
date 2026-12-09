@@ -63,6 +63,9 @@ pub struct ModelInfo {
     pub has_tokenizer: bool,
     pub has_adapter: bool,
     pub has_quant: bool,
+    /// Declared checkpoint dtype from `config.json` (`torch_dtype`), if present.
+    #[serde(default)]
+    pub dtype: Option<String>,
     pub modified_ms: Option<u64>,
     pub error: Option<String>,
 }
@@ -120,6 +123,26 @@ pub struct TrainingConfig {
     pub export_name: String,
     pub device: String,
     pub precision: String,
+    /// Warmup steps; 0 asks the trainer for its automatic value.
+    #[serde(default)]
+    pub warmup_steps: usize,
+    /// `linear_warmup`, `cosine` or `constant`.
+    #[serde(default = "default_scheduler")]
+    pub scheduler: String,
+    /// Validate every N optimizer steps when a validation split exists.
+    #[serde(default = "default_eval_every")]
+    pub eval_every_steps: usize,
+    /// Stop after N validations without improvement; 0 disables it.
+    #[serde(default)]
+    pub early_stopping_patience: usize,
+}
+
+fn default_scheduler() -> String {
+    "linear_warmup".into()
+}
+
+fn default_eval_every() -> usize {
+    1
 }
 
 impl Default for TrainingConfig {
@@ -154,6 +177,10 @@ impl Default for TrainingConfig {
             export_name: "t4-export".into(),
             device: "cpu".into(),
             precision: "f32".into(),
+            warmup_steps: 0,
+            scheduler: default_scheduler(),
+            eval_every_steps: default_eval_every(),
+            early_stopping_patience: 0,
         }
     }
 }
@@ -227,7 +254,9 @@ pub struct ExperimentSummary {
     pub best_loss: Option<f64>,
     pub mode: String,
     pub model_name: String,
+    pub dataset_name: String,
     pub steps: usize,
+    pub elapsed_secs: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -240,6 +269,9 @@ pub struct CheckpointInfo {
     pub bytes: u64,
     pub modified_ms: Option<u64>,
     pub experiment_id: Option<String>,
+    /// Base model recorded by the experiment that wrote this checkpoint.
+    #[serde(default)]
+    pub model_name: Option<String>,
     pub valid: bool,
     pub error: Option<String>,
 }

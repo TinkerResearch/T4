@@ -80,7 +80,7 @@ cd python
 maturin develop --release --features extension-module   # in a virtualenv
 # or build a wheel (the release artifact is built exactly this way):
 maturin build --release -i python3 --features extension-module
-# -> target/wheels/t4-1.0.2-cp38-abi3-*.whl
+# -> target/wheels/t4-1.0.3-cp38-abi3-*.whl
 ```
 
 The `extension-module` feature is the standard PyO3 packaging split:
@@ -105,6 +105,6 @@ PYTHONPATH=python python3 -c "import t4; print(t4.device_info())"
 - `t4-memory` device pool: `--features cuda`
 - `t4-kernels` CUDA kernels: `--features cuda-kernels` (requires nvcc;
   set `T4_CUDA_ARCH`, default sm_75). The build path is exercised on
-  Linux; the kernels were not run on NVIDIA hardware for v1.0.2.
+  Linux; the kernels were not run on NVIDIA hardware for v1.0.3.
 - PyPI/Conda publication is not part of this release; the wheel is the
   deliverable.

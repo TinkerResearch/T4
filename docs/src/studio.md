@@ -17,11 +17,13 @@ It runs on Windows 10/11, macOS 11+, and Linux.
 ## Build and run
 
 The Leptos bundle is built with [Trunk](https://trunkrs.dev/). Install
-it once, then build the frontend before starting the app:
+Rust **1.94+** (Tauri 2.13's MSRV) and Trunk once, then build the
+frontend before starting the app:
 
 ```bash
-rustup target add wasm32-unknown-unknown
-cargo install trunk --locked --version 0.22.2
+rustup toolchain install 1.94.0
+rustup target add wasm32-unknown-unknown --toolchain 1.94.0
+cargo +1.94.0 install trunk --locked --version 0.22.2
 
 cd crates/t4-studio-ui
 trunk build --release --dist ../t4-studio/dist
@@ -83,11 +85,12 @@ injection, checkpoints, evaluation, export) without a GPU.
 
 ## Pages
 
-### Dashboard
+### Overview
 
-Counts for models, datasets, experiments, checkpoints and evaluations,
-GPU availability, live training status, recent experiments and
-checkpoints, CPU/RAM/process information, and the current data directory.
+An engineering summary rather than an analytics dashboard: the active
+run with live controls, counts for models, datasets, experiments,
+checkpoints and evaluations, GPU availability, recent experiments and
+checkpoints, host CPU/RAM/process information, and recent activity.
 Every value is read from the backend; unsupported hardware metrics are
 shown as unavailable rather than zero.
 
@@ -109,8 +112,13 @@ delete one. Token counts come from the model tokenizer, not an estimate.
 Choose a model and dataset, then configure the run: method (LoRA, QLoRA,
 full), optimizer, epochs, batch size, gradient accumulation, learning
 rate, sequence length, validation split, gradient clipping, seed, output
-directory, and precision. CUDA device selection appears when the backend
-reports devices.
+directory, and precision. The Basic/Advanced tabs expose scheduler,
+warmup, checkpoint cadence, auto-resume, gradient checkpointing, packing,
+assistant-only loss, evaluation cadence and early-stopping patience.
+Adapter and quantization controls appear only for LoRA/QLoRA, and
+QLoRA-specific controls only for QLoRA. The current trainer is f32 on the
+CPU; the CUDA device and reduced-precision options are disabled and
+labelled unavailable rather than silently accepted.
 
 Controls start, pause, resume, and stop a run. The live panel shows loss,
 validation loss, learning rate, step, epoch, tokens per second, elapsed
@@ -158,12 +166,99 @@ highlighted.
 
 Theme, sidebar width and collapse state, confirmation behaviour,
 directory defaults (models, datasets, checkpoints, run output, exports),
-default device and precision, logging level, optional log file mirroring,
-keyboard shortcuts, and build information. Settings persist as JSON:
+training defaults, logging level, optional log file mirroring, and
+application preferences. Settings persist as JSON:
 
 - Linux: `$XDG_CONFIG_HOME/t4-studio/settings.json` (usually `~/.config`)
 - macOS: `~/Library/Application Support/t4-studio/settings.json`
 - Windows: `%APPDATA%\t4-studio\settings.json`
+
+### About T4
+
+Version, build profile, repository and license, the detected host
+(OS, CPU, threads, RAM, CUDA availability, data directory), and the
+engine capability table. Capabilities are labelled by the level actually
+verified; CUDA remains hardware-gated.
+
+## UI architecture
+
+The frontend is deliberately layered so pages compose rather than
+duplicate behaviour:
+
+```
+crates/t4-studio-ui/src
+├── lib.rs          bootstrap, settings/theme, Tauri event subscriptions
+├── state.rs        AppCtx, navigation, formatting, derived signals
+├── services.rs     typed invoke/listen wrappers over window.__TAURI__
+├── api.rs          one function per Tauri command (wire names in one place)
+├── layouts/mod.rs  sidebar, top bar, status bar, command palette, shell
+├── components/     reusable buttons, fields, tables, charts, dialogs, states
+├── icons.rs        inline stroke icon set
+├── pages/          one module per navigation destination
+└── styles.css      design tokens and all visual styling
+```
+
+`AppCtx` is provided once at the root. It owns settings, the active page,
+training status, accumulated loss series, logs, system information,
+pending cross-page selections (for example “train with this model”) and
+the sidebar state. Pages read and update these signals; they never create
+a second global store.
+
+Tauri events are registered once in `lib.rs` after bootstrap:
+`t4://training-progress`, `t4://training-status`, `t4://log` and the
+`t4://*-changed` invalidations. The device page additionally polls NVML
+every 2.5 s because hardware telemetry is not event-driven; the poll stops
+on component cleanup. The app does not poll training while idle.
+
+## Design system
+
+All visual decisions live in `styles.css` as custom properties:
+
+- **Surfaces**: canvas, sidebar, panel, raised, inset.
+- **Borders**: subtle, default, strong, focus.
+- **Text**: primary, secondary, muted, faint, inverse.
+- **Accent and state**: one restrained T4 accent plus success, warning and
+  error, each with a soft background variant.
+- **Typography**: UI sans for labels and prose, monospace for paths,
+  identifiers, metrics and log lines; a fixed scale for page titles,
+  panel titles, body, labels, metadata and helper text.
+- **Spacing and dimensions**: a 4 px spacing scale, control heights, row
+  heights, sidebar widths, radii and motion tokens.
+
+The default theme is dark charcoal with neutral gray type and silver
+accents. The light theme uses the same tokens and hierarchy. Pages use
+shared table, panel, field, badge and toolbar classes; they do not invent
+local colors or spacing.
+
+## Components
+
+Reusable Leptos components live in `components/`:
+
+- buttons, icon buttons and segmented controls;
+- text inputs, selects, fields and toggles;
+- tables, tabs, badges, status pills and progress bars;
+- panels, section headings, key/value grids and metric rows;
+- line charts with axes and legends, meters and bar comparisons;
+- dialogs, confirm dialogs, modals, toasts and tooltips;
+- empty, loading and error states;
+- the inline T4 logo and stroke icon set.
+
+Components are small functions over signals and callbacks. Interaction
+state (open dialog, selected row, paused stream, dirty form) stays in the
+page that owns it. Destructive actions use the shared confirmation dialog.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl/Cmd+K` | Open the command palette |
+| `Ctrl/Cmd+B` | Collapse or expand the sidebar |
+| `Ctrl/Cmd+1` … `Ctrl/Cmd+9`, `Ctrl/Cmd+0` | Jump to Overview … Logs, Settings |
+| `Esc` | Close the command palette |
+
+The command palette searches page titles, descriptions and groups, and
+offers real actions (create the demo workspace, refresh data, toggle the
+sidebar).
 
 ## Dataset format
 
@@ -222,8 +317,8 @@ integrity; the frontend is compiled by Trunk in CI.
   normal windowed executable; SmartScreen may warn until the release is
   signed. WebView2 is required and is present on current Windows 10/11.
 - **CUDA** — optional everywhere. The app shows detected devices on
-  Dashboard and Devices, and falls back to the CPU engine when no driver
-  is present.
+  Overview and Device Monitor, and falls back to the CPU engine when no
+  driver is present.
 
 ## Design constraints
 

@@ -1,4 +1,5 @@
-//! Application shell: sidebar, top bar, status bar and command palette.
+//! Application shell: grouped sidebar, contextual top bar, status bar and the
+//! global command palette.
 
 use leptos::*;
 use wasm_bindgen::closure::Closure;
@@ -6,9 +7,9 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api;
-use crate::components::{Icon, StatePill, ToastHost};
+use crate::components::{Icon, Logo, StatePill, ToastHost};
 use crate::pages::PageView;
-use crate::state::{format_bytes, state_label, AppCtx, Page};
+use crate::state::{format_bytes, format_duration, state_label, AppCtx, NavGroup, Page};
 
 fn save_ui(ctx: AppCtx) {
     let mut settings = ctx.settings.get_untracked();
@@ -44,20 +45,10 @@ pub fn AppShell() -> impl IntoView {
                     return;
                 }
                 if meta {
-                    let page = match key.as_str() {
-                        "1" => Some(Page::Dashboard),
-                        "2" => Some(Page::Models),
-                        "3" => Some(Page::Datasets),
-                        "4" => Some(Page::Training),
-                        "5" => Some(Page::Experiments),
-                        "6" => Some(Page::Checkpoints),
-                        "7" => Some(Page::Evaluation),
-                        "8" => Some(Page::Devices),
-                        "9" => Some(Page::Logs),
-                        "0" => Some(Page::Settings),
-                        _ => None,
-                    };
-                    if let Some(page) = page {
+                    if let Some(page) = Page::ALL
+                        .into_iter()
+                        .find(|p| p.shortcut() == Some(key.as_str()))
+                    {
                         ev.prevent_default();
                         ctx.navigate(page);
                     }
@@ -74,7 +65,7 @@ pub fn AppShell() -> impl IntoView {
     let on_move = move |ev: web_sys::PointerEvent| {
         if resizing.get_untracked() {
             let delta = ev.client_x() as f64 - start_x.get_untracked();
-            let width = (start_w.get_untracked() + delta).clamp(180.0, 420.0);
+            let width = (start_w.get_untracked() + delta).clamp(190.0, 420.0);
             ctx.sidebar_width.set(width);
         }
     };
@@ -86,17 +77,8 @@ pub fn AppShell() -> impl IntoView {
     };
 
     view! {
-        <div
-            class="app"
-            data-theme=move || ctx.settings.get().theme
-            on:pointermove=on_move
-            on:pointerup=on_up
-        >
-            <Sidebar
-                resizing=resizing
-                start_x=start_x
-                start_w=start_w
-            />
+        <div class="app" on:pointermove=on_move on:pointerup=on_up>
+            <Sidebar resizing=resizing start_x=start_x start_w=start_w />
             <div class="main">
                 <Topbar />
                 <main class="content">
@@ -106,7 +88,7 @@ pub fn AppShell() -> impl IntoView {
                         } else {
                             view! {
                                 <div class="boot">
-                                    <div class="boot-logo">"T4"</div>
+                                    <Logo width=52 />
                                     <div class="boot-text">"Starting the T4 engine…"</div>
                                 </div>
                             }
@@ -131,30 +113,27 @@ fn Sidebar(
     let ctx = expect_context::<AppCtx>();
     let width = move || {
         if ctx.sidebar_collapsed.get() {
-            64.0
+            62.0
         } else {
             ctx.sidebar_width.get()
         }
     };
-    view! {
-        <aside
-            class="sidebar"
-            class:collapsed=move || ctx.sidebar_collapsed.get()
-            style=move || format!("width:{:.0}px", width())
-        >
-            <div class="brand">
-                <div class="brand-mark">"T4"</div>
-                <div class="brand-text" class:hide=move || ctx.sidebar_collapsed.get()>
-                    <strong>"T4 Studio"</strong>
-                    <span>"Train Smarter"</span>
+    let group_block = move |group: NavGroup| {
+        let collapsed = ctx.sidebar_collapsed.get();
+        view! {
+            <div class="nav-group">
+                <div class="nav-group-label" class:hide=collapsed>
+                    {group.label()}
                 </div>
-            </div>
-            <nav class="nav">
-                <For each=move || Page::ALL key=|p| p.slug() let:page>
+                <For
+                    each=move || Page::ALL.into_iter().filter(move |p| p.group() == group)
+                    key=|p| p.slug()
+                    let:page
+                >
                     <button
                         class="nav-item"
                         class:active=move || ctx.page.get() == page
-                        title=page.title()
+                        aria-label=page.title()
                         data-tip=move || {
                             if ctx.sidebar_collapsed.get() {
                                 page.title().to_string()
@@ -162,32 +141,68 @@ fn Sidebar(
                                 String::new()
                             }
                         }
+                        aria-current=move || (ctx.page.get() == page).to_string()
                         on:click=move |_| ctx.navigate(page)
                     >
                         <span class="nav-icon"><Icon name=page.icon() size=16 /></span>
                         <span class="nav-label" class:hide=move || ctx.sidebar_collapsed.get()>
                             {page.title()}
                         </span>
-                        <span class="nav-key" class:hide=move || ctx.sidebar_collapsed.get()>
-                            {page.shortcut()}
-                        </span>
                     </button>
                 </For>
+            </div>
+        }
+    };
+
+    view! {
+        <aside
+            class="sidebar"
+            class:collapsed=move || ctx.sidebar_collapsed.get()
+            style=move || format!("width:{:.0}px", width())
+        >
+            <div class="brand">
+                <div class="brand-logo"><Logo width=27 /></div>
+                <div class="brand-text" class:hide=move || ctx.sidebar_collapsed.get()>
+                    <strong>"T4 Studio"</strong>
+                    <span>"Machine learning workspace"</span>
+                </div>
+            </div>
+            <nav class="nav" aria-label="Primary">
+                {NavGroup::ALL.into_iter().map(group_block).collect_view()}
             </nav>
             <div class="sidebar-foot">
+                <div class="side-status" class:hide=move || ctx.sidebar_collapsed.get()>
+                    <span class=move || format!("dot {}", if ctx.system.get().map(|s| s.cuda_available).unwrap_or(false) { "ok" } else { "" })></span>
+                    <span class="side-status-text">
+                        {move || {
+                            ctx.system
+                                .get()
+                                .map(|s| {
+                                    if s.cuda_available {
+                                        s.devices
+                                            .first()
+                                            .map(|g| g.name.clone())
+                                            .unwrap_or_else(|| "CUDA".into())
+                                    } else {
+                                        "CPU reference".into()
+                                    }
+                                })
+                                .unwrap_or_else(|| "Connecting…".into())
+                        }}
+                    </span>
+                    <span class="side-version">{format!("v{}", env!("CARGO_PKG_VERSION"))}</span>
+                </div>
                 <button
-                    class="icon-btn"
+                    class="icon-btn side-collapse"
                     title="Toggle sidebar (Ctrl/Cmd+B)"
+                    aria-label="Toggle sidebar"
                     on:click=move |_| {
                         ctx.sidebar_collapsed.update(|v| *v = !*v);
                         save_ui(ctx);
                     }
                 >
-                    <Icon name="panel-left" size=16 />
+                    <Icon name="panel-left" size=15 />
                 </button>
-                <span class="foot-version" class:hide=move || ctx.sidebar_collapsed.get()>
-                    {format!("v{}", env!("CARGO_PKG_VERSION"))}
-                </span>
             </div>
             <div
                 class="resizer"
@@ -208,23 +223,25 @@ fn Topbar() -> impl IntoView {
     let ctx = expect_context::<AppCtx>();
     view! {
         <header class="topbar">
-            <div class="crumbs">
-                <span class="crumb-root">"T4"</span>
+            <div class="crumbs" aria-label="Breadcrumb">
+                <span class="crumb-root">{move || ctx.page.get().group().label()}</span>
                 <span class="crumb-sep">"/"</span>
                 <span class="crumb-current">{move || ctx.page.get().title()}</span>
             </div>
             <div class="topbar-actions">
                 <button
-                    class="btn btn-sm btn-ghost palette-btn"
+                    class="search-trigger"
+                    title="Search pages and actions"
                     on:click=move |_| ctx.command_open.set(true)
                 >
                     <Icon name="search" size=14 />
                     <span>"Search"</span>
-                    <kbd>"⌘K"</kbd>
+                    <kbd>"Ctrl K"</kbd>
                 </button>
                 <button
                     class="icon-btn"
                     title="Refresh page data"
+                    aria-label="Refresh page data"
                     on:click=move |_| ctx.reload()
                 >
                     <Icon name="refresh" size=15 />
@@ -247,15 +264,15 @@ fn StatusBar() -> impl IntoView {
             <div class="status-left">
                 <span class="status-item">
                     <span class="dot ok"></span>
-                    "Backend"
+                    "Engine online"
                 </span>
                 <span class="status-item">{format!("v{}", env!("CARGO_PKG_VERSION"))}</span>
                 <span class="status-item">
                     {move || {
                         let s = system();
                         match s {
-                            Some(s) if s.cuda_available => "CUDA".to_string(),
-                            Some(_) => "CPU".to_string(),
+                            Some(s) if s.cuda_available => "CUDA detected".to_string(),
+                            Some(_) => "CPU trainer".to_string(),
                             None => "Connecting".to_string(),
                         }
                     }}
@@ -276,25 +293,20 @@ fn StatusBar() -> impl IntoView {
                     {move || {
                         let st = ctx.status.get();
                         if st.state == "idle" {
-                            "Idle".to_string()
+                            "No active run".to_string()
                         } else {
-                            format!(
-                                "{} · step {}/{}",
-                                state_label(&st.state),
-                                st.step,
-                                st.total_steps
-                            )
+                            format!("{} · step {}/{}", state_label(&st.state), st.step, st.total_steps)
                         }
                     }}
                 </span>
                 <span class="status-item">
-                    <Icon name="clock" size=12 />
+                    <Icon name="clock" size=11 />
                     {move || {
                         let st = ctx.status.get();
                         if st.state == "idle" {
                             "—".to_string()
                         } else {
-                            crate::state::format_duration(st.elapsed_secs)
+                            format_duration(st.elapsed_secs)
                         }
                     }}
                 </span>
@@ -318,7 +330,7 @@ fn CommandPalette() -> impl IntoView {
         }
     });
 
-    let results = move || {
+    let pages = move || {
         let q = query.get().to_lowercase();
         Page::ALL
             .into_iter()
@@ -326,12 +338,49 @@ fn CommandPalette() -> impl IntoView {
                 q.is_empty()
                     || p.title().to_lowercase().contains(&q)
                     || p.description().to_lowercase().contains(&q)
+                    || p.group().label().to_lowercase().contains(&q)
             })
+            .collect::<Vec<_>>()
+    };
+    let actions = move || {
+        let q = query.get().to_lowercase();
+        let all = [
+            ("demo", "Create demo workspace", "zap"),
+            ("refresh", "Refresh workspace data", "refresh"),
+            ("toggle", "Toggle the sidebar", "panel-left"),
+        ];
+        all.into_iter()
+            .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
             .collect::<Vec<_>>()
     };
     let choose = move |page: Page| {
         ctx.navigate(page);
         ctx.command_open.set(false);
+    };
+    let run_action = move |action: &'static str| {
+        ctx.command_open.set(false);
+        match action {
+            "demo" => {
+                spawn_local(async move {
+                    match api::create_demo_workspace().await {
+                        Ok(model) => {
+                            ctx.toast(
+                                crate::state::ToastKind::Success,
+                                format!("Demo workspace ready: {}", model.name),
+                            );
+                            ctx.reload();
+                        }
+                        Err(e) => ctx.error(e),
+                    }
+                });
+            }
+            "refresh" => ctx.reload(),
+            "toggle" => {
+                ctx.sidebar_collapsed.update(|v| *v = !*v);
+                save_ui(ctx);
+            }
+            _ => {}
+        }
     };
 
     view! {
@@ -343,14 +392,14 @@ fn CommandPalette() -> impl IntoView {
                         <input
                             node_ref=input_ref
                             class="input bare"
-                            placeholder="Jump to a page…"
+                            placeholder="Search pages and actions…"
                             prop:value=move || query.get()
                             on:input=move |ev| query.set(event_target_value(&ev))
                             on:keydown=move |ev: web_sys::KeyboardEvent| {
                                 match ev.key().as_str() {
                                     "Escape" => ctx.command_open.set(false),
                                     "Enter" => {
-                                        if let Some(page) = results().first().copied() {
+                                        if let Some(page) = pages().first().copied() {
                                             choose(page);
                                         }
                                     }
@@ -361,14 +410,29 @@ fn CommandPalette() -> impl IntoView {
                         <kbd>"ESC"</kbd>
                     </div>
                     <div class="palette-list">
-                        <For each=results key=|p| p.slug() let:page>
+                        <div class="palette-section">"Pages"</div>
+                        <For each=pages key=|p| p.slug() let:page>
                             <button class="palette-item" on:click=move |_| choose(page)>
                                 <Icon name=page.icon() size=16 />
-                                <span class="palette-item-title">{page.title()}</span>
-                                <span class="palette-item-desc">{page.description()}</span>
-                                <kbd>{page.shortcut()}</kbd>
+                                <span class="palette-item-main">
+                                    <span class="palette-item-title">{page.title()}</span>
+                                    <span class="palette-item-desc">{page.description()}</span>
+                                </span>
+                                <span class="palette-item-group">{page.group().label()}</span>
+                                {page.shortcut().map(|k| view! { <kbd>{format!("Ctrl {k}")}</kbd> })}
                             </button>
                         </For>
+                        <Show when=move || !actions().is_empty()>
+                            <div class="palette-section">"Actions"</div>
+                            <For each=actions key=|a| a.0 let:action>
+                                <button class="palette-item" on:click=move |_| run_action(action.0)>
+                                    <Icon name=action.2 size=16 />
+                                    <span class="palette-item-main">
+                                        <span class="palette-item-title">{action.1}</span>
+                                    </span>
+                                </button>
+                            </For>
+                        </Show>
                     </div>
                 </div>
             </div>
