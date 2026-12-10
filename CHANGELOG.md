@@ -6,6 +6,34 @@ remains the reference implementation. **CUDA execution is not yet
 validated on hardware in this environment** — `scripts/phase23_colab.sh`
 and `notebooks/phase23_gpu_validation.ipynb` are the gate.
 
+### Fixed — Phase 23.2
+
+- `t4-cuda`: CUDA allocation accounting can no longer underflow.
+  `reset_memory_stats()` refuses to rebase while buffers are live (that
+  rebase is what wrapped the counters under the parallel
+  `cuda_validation` suite: `allocated_bytes: 18446744073709551604`), the
+  counters live behind one mutex so a snapshot is always consistent, every
+  update is checked (`checked_add` for allocation, saturating subtraction
+  plus `accounting_errors` for a free that does not balance, never a silent
+  wrap), and `MemoryStats` gained `total_frees`, `accounting_errors` and
+  `is_balanced()`. `CudaBuffer` is `Clone`/`Debug`; a clone shares the one
+  `cuMemAlloc` allocation. The `cuda_validation` suite serializes itself so
+  `cargo test -- --ignored` is safe without `--test-threads=1`.
+- `t4-examples`: the Phase 23 GPU report sizes its workload from required
+  optimizer updates instead of batches. With `gradient_accumulation = 2`,
+  the old 3/2/2 batch counts produced 2/1/1 updates; the report now feeds
+  `required_steps * gradient_accumulation` batches (full FT 7 → 4 updates,
+  LoRA/QLoRA 4 → 2 each), keeps the 3/2/2 floors, and gates every mode on
+  finite losses and gradients, moved weights, `micro_batches == batches`,
+  `global_step == optimizer_steps`, and device memory returning to its
+  baseline with `accounting_errors == 0` after cleanup. The plan is mirrored
+  on the CPU reference path by `tests/integration/phase23_workload.rs`
+  (4/2/2 updates, finite losses, weights moved).
+- `scripts/phase23_colab.sh`: `cuda_validation` runs with
+  `--test-threads=1`, and a new `verify_report` step re-reads the JSON and
+  fails the run unless `status == "pass"`, every mode met its optimizer
+  floor and the memory-after-cleanup block is clean.
+
 ### Added
 
 - `t4-tensor::device`: `DeviceBackend` trait (binary/unary/copy/reduce/

@@ -130,7 +130,7 @@ run_gpu_suite() { # run_gpu_suite <suite> <harness flags>
   rm -f "$log"
 }
 
-run_gpu_suite cuda_validation "--ignored --nocapture"
+run_gpu_suite cuda_validation "--ignored --nocapture --test-threads=1"
 for suite in gpu_smoke gpu_phase3 gpu_phase6 gpu_phase7 gpu_phase8; do
   run_gpu_suite "$suite" "--nocapture"
 done
@@ -143,6 +143,70 @@ if cargo run --release -p t4-examples --features "$FEATURE" \
   record "phase23_gpu_report" "PASS"
 else
   record "phase23_gpu_report" "FAIL"
+fi
+
+# The binary exits nonzero on its own checks, but the report is the artifact:
+# verify it here too, so a "status: fail" or a mode short of its optimizer-step
+# floor can never slip through on a zero exit code.
+verify_report() {
+  step "report verification ($REPORT)"
+  python3 - "$REPORT" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path) as fh:
+        report = json.load(fh)
+except Exception as exc:  # missing or unparsable report
+    print(f"FAIL: cannot read {path}: {exc}")
+    sys.exit(1)
+
+problems = []
+if report.get("status") != "pass":
+    problems.append(f"status={report.get('status')!r} failures={report.get('failures')}")
+
+required = {"full_finetuning": 3, "lora": 2, "qlora_nf4": 2}
+for key, minimum in required.items():
+    run = report.get(key) or {}
+    steps = run.get("optimizer_steps", run.get("steps_done", 0))
+    print(f"{key}: {steps} optimizer step(s), {minimum} required, "
+          f"micro-batches={run.get('micro_batches')}/{run.get('batches')}, "
+          f"grad_norm={run.get('final_grad_norm')}")
+    if steps < minimum:
+        problems.append(f"{key}: {steps} optimizer step(s) < {minimum}")
+    for flag in ("losses_finite", "grad_norm_finite", "weights_changed",
+                 "all_params_on_device"):
+        if not run.get(flag):
+            problems.append(f"{key}: {flag} is false")
+    if run.get("micro_batches") != run.get("batches"):
+        problems.append(f"{key}: consumed {run.get('micro_batches')} micro-batches "
+                        f"from {run.get('batches')} batches")
+
+mem = report.get("memory_after_cleanup") or {}
+print(f"memory after cleanup: {mem}")
+if not mem.get("returned_to_baseline"):
+    problems.append(f"device memory did not return to its baseline: {mem}")
+if mem.get("accounting_errors", 0) != 0:
+    problems.append(f"unbalanced CUDA frees: {mem.get('accounting_errors')}")
+
+ckpt = report.get("checkpoint") or {}
+if not ckpt.get("resumed_step_ok"):
+    problems.append(f"checkpoint round-trip failed: {ckpt}")
+
+if problems:
+    print("\nREPORT VERIFICATION: FAILED")
+    for p in problems:
+        print(f"  - {p}")
+    sys.exit(1)
+print("\nREPORT VERIFICATION: PASSED")
+PY
+}
+
+if verify_report; then
+  record "report verification" "PASS"
+else
+  record "report verification" "FAIL"
 fi
 
 step "GPU memory after the run"

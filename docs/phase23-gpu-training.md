@@ -1,14 +1,21 @@
 # Phase 23 — end-to-end GPU training
 
-Status: **implemented; the Phase 23.1 checkpoint serialization fix is in,
-awaiting re-validation on a Tesla T4.** The last real T4 run passed 13/14
-Phase 23 GPU tests; the single failure was checkpoint serialization
-(`InvalidArgument("safetensors: storage/dtype inconsistency (f64 slice
-unavailable)")`), fixed as described in section 5.1. The CPU suites,
-formatting and clippy pass here; the CUDA *execution* has not been re-run in
-this environment (no driver, no GPU, no `nvcc`). `scripts/phase23_colab.sh` /
-`notebooks/phase23_gpu_validation.ipynb` are the gate, and Phase 23 is not
-complete until they pass on a Tesla T4.
+Status: **Phase 23.2 (CUDA memory accounting + training-report completion) is
+implemented; awaiting the Tesla T4 gate.** The last real T4 run passed the CUDA
+build, the GPU smoke test, phases 3/6/7/8, all 17 Phase 23 tests and the
+Phase 23.1 checkpoint serialization fix. Two items failed:
+
+* `cuda_validation::repeated_allocations_do_not_leak` reported
+  `allocated_bytes: 18446744073709551604` / `live_buffers:
+  18446744073709551613` — an unsigned counter wrapped below zero;
+* the training report missed its optimizer-step minimums (full fine-tuning
+  2/3, LoRA 1/2, NF4 QLoRA 1/2).
+
+Both root causes are diagnosed and fixed in section 5.2. The CPU suites,
+formatting and clippy pass in this environment; the CUDA *execution* has not
+been re-run here (no driver, no GPU, no `nvcc`).
+`scripts/phase23_colab.sh` / `notebooks/phase23_gpu_validation.ipynb` are the
+gate, and Phase 23 is not complete until they pass on a Tesla T4.
 
 This document is the Stage 1 deliverable (audit) plus the record of what was
 built on top of it: sections 1–2 describe the execution path as v1.0.3 shipped
@@ -246,20 +253,45 @@ Tests skip with an explicit `GPU PHASE 23: SKIP — <reason>` line when no
 device/backend is present. `T4_REQUIRE_GPU=1` (set by the Colab script) turns
 a skip into a failure, so a broken build cannot masquerade as a pass.
 
+Phase 23.2 adds two CPU-testable layers to that gate:
+
+* `crates/t4-cuda/src/buffer.rs` — 8 allocation-accounting regressions (single
+  alloc/free, several sizes, `Clone`/view sharing, failed allocation, 100
+  alloc/drop cycles, reset-under-live-buffer, underflow saturation, 8-thread
+  counter consistency). The GPU-gated ones skip explicitly without a driver;
+  the counter-logic ones run everywhere.
+* `crates/t4-trainer/src/lib.rs` —
+  `optimizer_steps_are_window_based_not_batch_based` pins the batch →
+  optimizer-step mapping (`3 batches / accum 2 → 2 steps`, `6 → 3`, `7 → 4`)
+  that the GPU report's workload is derived from.
+* `tests/integration/phase23_workload.rs` — the report's own plan
+  (`required_steps * gradient_accumulation` batches, accumulation 2, the
+  3/2/2 floors) executed on the CPU reference path over the demo checkpoint:
+  full fine-tuning makes 4 updates, LoRA 2, NF4 QLoRA 2, every loss is finite
+  and every mode moves a weight. This is the check that caught the
+  fingerprint bug: adapter modes train `lora_parameters()`, so a fingerprint
+  over `named_parameters()` alone reported "weights unchanged" for LoRA/QLoRA.
+
 ## 5. Validation status
 
-Run locally for Phase 23.1 (this environment: no NVIDIA driver, no `nvcc`, no
-GPU — `libcuda.so` is absent). The Tauri/WebKit system libraries were installed
-for this run, so the whole workspace builds and tests here:
+Run locally for Phase 23.2 (this environment: no NVIDIA driver, no `nvcc`, no
+GPU — `libcuda.so` is absent, and the GTK/WebKit development packages the Tauri
+shell needs are not installed and cannot be added without root). The three
+`t4-studio*` crates are therefore excluded from the workspace-wide commands
+below; everything else builds and tests here:
 
 | Check | Result |
 |-------|--------|
 | `cargo fmt --all -- --check` | clean |
-| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
-| `cargo test --workspace` | **556 passed, 0 failed, 10 ignored** (82 test binaries). The 10 ignored are `cuda_validation`'s `#[ignore]` GPU tests. The 556 include 24 GPU tests that printed `SKIP — no usable GPU ... (libcuda.so not found)` and returned: `gpu_smoke` 1, `gpu_phase3` 1, `gpu_phase6` 1, `gpu_phase7` 1, `gpu_phase8` 3, `gpu_phase23` 17. No GPU result is claimed for them. |
+| `cargo clippy --workspace --exclude t4-studio --exclude t4-studio-ui --exclude t4-studio-api --all-targets -- -D warnings` | clean (the full `--workspace` run fails at `glib-sys` because no `pkg-config`/GTK is installed in this sandbox — a build-environment limit, not a code finding) |
+| `cargo test --workspace` (same three exclusions) | **564 passed, 0 failed, 10 ignored** (76 test binaries). The 10 ignored are `cuda_validation`'s `#[ignore]` GPU tests. The 564 include 24 GPU tests that printed `SKIP — no usable GPU ... (libcuda.so not found)` and returned: `gpu_smoke` 1, `gpu_phase3` 1, `gpu_phase6` 1, `gpu_phase7` 1, `gpu_phase8` 3, `gpu_phase23` 17. No GPU result is claimed for them. |
+| `cargo test -p t4-cuda` (Phase 23.2 accounting) | 20 passed — 12 pre-existing + 8 new accounting regressions; the GPU-gated ones skip on this host |
+| `cargo test -p t4-trainer optimizer_steps_are_window_based_not_batch_based` | 1 passed — pins the batch→optimizer-step mapping the report depends on |
+| `cargo test -p t4-testsuite --test integration_phase23_workload` | 2 passed — the report's plan on the CPU path: 4 / 2 / 2 optimizer updates, finite losses, weights moved |
 | `cargo test -p t4-tensor` (Phase 23.1 regression) | 74 passed — includes `strided_views_rematerialize_without_narrowing` |
 | `cargo test -p t4-export` (Phase 23.1 regressions) | 22 passed, 0 failed — including the four new serialization tests |
 | `cargo run -p t4-examples --bin phase23_gpu_report` | exit 2, `status: "not_run"` — reports the missing driver instead of a fake pass |
+| `bash -n scripts/phase23_colab.sh` | clean; `verify_report` exercised against a passing and a failing sample report (exit 0 / 1) |
 | `cargo build -p t4-kernels --features cuda-kernels` | **NOT RUN** — no `nvcc` in this environment |
 | CUDA runtime tests on hardware | **NOT RUN** — must be re-run on the T4 gate |
 
@@ -326,46 +358,198 @@ it stores) and re-uploads them on import.
 touch this path; the only host transfers are `loss.item_f64()` (unchanged) and
 the explicit checkpoint save/load boundary.
 
+### 5.2 Phase 23.2 — CUDA memory accounting and the training report
+
+Two independent defects blocked the Phase 23 gate. Neither was a kernel
+problem: the kernels, the training loop and checkpoint serialization were
+already correct.
+
+#### A. CUDA memory accounting underflow
+
+**Symptom.** `repeated_allocations_do_not_leak` (10-test `cuda_validation`
+suite, run with `--ignored` on the T4) failed with
+
+```
+live_buffers: 18446744073709551613      // 0 - 3
+allocated_bytes: 18446744073709551604   // 0 - 12
+```
+
+**Root cause — two bugs stacked.**
+
+1. `reset_memory_stats()` zeroed four process-wide atomics unconditionally.
+   `cuda_validation` runs its tests on parallel harness threads, and the
+   other tests hold live `CudaBuffer`s across that reset. When those buffers
+   dropped, `record_free` subtracted from counters that no longer contained
+   their allocations. The deltas are small and test-order dependent — every
+   buffer still live at the reset subtracts its own size when it drops, which
+   is what the `-12` bytes / `-3` buffers on the T4 are (the sum of whatever
+   was in flight, not a fixed number).
+2. `record_free` used a bare `AtomicU64::fetch_sub`, so the wrap was silent —
+   a broken counter looked like a huge live allocation instead of a failure.
+
+The allocation path itself was already correct: one `record_alloc` per
+successful `cuMemAlloc`, one `record_free` per successful `cuMemFree`, and
+`CudaBuffer` views (`sub`, and now `Clone`) share a single
+`Arc<Allocation>`, so a handle clone neither allocates nor frees.
+
+**Fix.**
+
+* The counters are one `Mutex<Counters>` instead of four independent atomics,
+  so an allocation is either fully counted or not counted at all and a reader
+  never sees bytes without the matching buffer count. Updates are thread-safe
+  by construction.
+* Every counter update is checked. `record_alloc` uses `checked_add` and
+  panics with a named overflow rather than wrapping; `record_free`
+  compares before subtracting and, on an unmatched free, *saturates* at zero,
+  increments `accounting_errors`, and prints a diagnostic. A failed
+  `cuMemFree` is reported the same way (the allocation stays counted, so the
+  leak is visible).
+* `reset_memory_stats()` returns `Result<()>` and refuses to rebase while any
+  buffer is live — the exact operation that produced the wrap. `MemoryStats`
+  gained `total_frees` and `accounting_errors`, plus `is_balanced()`.
+* `CudaBuffer` is `Clone` (a handle clone on the same allocation) and `Debug`.
+* The `cuda_validation` suite serializes itself with a static mutex, so
+  `cargo test -- --ignored` is safe without `--test-threads=1`; the Colab
+  script additionally passes `--test-threads=1`.
+
+The leak probe keeps every original assertion and adds `total_frees == 200`,
+`accounting_errors == 0`, `peak_bytes > 0` and `is_balanced()`. Nothing was
+weakened.
+
+**Regression tests** (`crates/t4-cuda/src/buffer.rs`, GPU-gated ones skip
+explicitly on a machine without a driver):
+
+| Test | Covers |
+|------|--------|
+| `single_allocation_and_drop_are_counted_once` | exactly one alloc + one free; peak keeps its high-water mark |
+| `multiple_allocations_and_drops_are_counted_once` | five sizes, one count each, byte sum correct |
+| `clones_and_views_share_one_allocation` | `Clone` + `sub` + clone-of-view: 4 handles, 1 allocation, non-final drops do not decrement, the last one frees once |
+| `failed_allocation_is_not_counted` | zero-size and oversized (`OutOfMemory`) requests leave every counter at zero |
+| `repeated_allocation_cycles_return_to_zero` | 100 alloc/view/drop cycles, stats at zero after each |
+| `reset_refuses_to_rebase_under_live_buffers` | the Phase 23.2 root cause: reset under a live buffer errors and changes nothing |
+| `unmatched_free_saturates_instead_of_wrapping` | the observed failure mode: counters stay at 0, `accounting_errors` increments |
+| `accounting_helpers_are_consistent_under_threads` | 8 threads × 500 alloc/free: 4000/4000, zero live, zero errors |
+| `repeated_allocations_do_not_leak` (`cuda_validation`) | the original 200-allocation probe, now with free/error/balance assertions |
+
+#### B. Training report missed its optimizer-step minimums
+
+**Symptom.** The report demanded 3 full-FT / 2 LoRA / 2 QLoRA optimizer
+updates and measured 2/1/1.
+
+**Root cause.** The workload was sized in *batches* but the requirement is in
+*optimizer updates*. With `gradient_accumulation = 2`, the trainer performs an
+update on every full window of two micro-batches plus an epoch-end flush of a
+partial window. The report passed `steps = 3` (full) and `2` (adapters) as the
+batch count, so full FT got 3 micro-batches → one window + one flush = **2**
+updates, and each adapter mode got 2 micro-batches → one window = **1**
+update. `run.steps_done` was counted correctly; the configuration was simply
+too small. (The trainer's own accounting was verified, not assumed: the new
+`optimizer_steps_are_window_based_not_batch_based` CPU test pins 3 batches →
+2 steps, 2 → 1, 6 → 3, 7 → 4, 4 → 2.)
+
+**Fix** (`examples/src/bin/phase23_gpu_report.rs`).
+
+* The workload is derived from the required updates:
+  `batches = required_steps * gradient_accumulation (+ extra)`. Full FT gets
+  `3 * 2 + 1 = 7` batches (three full windows plus one leftover that exercises
+  the epoch-end flush → 4 updates); LoRA and NF4 QLoRA get `2 * 2 = 4` batches
+  (2 updates each). Gradient accumulation stays at 2 and the batch shape
+  (`2 × 8` tokens) is unchanged.
+* The thresholds are unchanged (3 / 2 / 2) and now live in named constants
+  (`FULL_MIN_STEPS`, `ADAPTER_MIN_STEPS`) that the checks and the JSON report
+  share.
+* The report records `batches`, `micro_batches`, `optimizer_steps`,
+  `required_optimizer_steps`, `global_step`, `gradient_accumulation`,
+  `batch_size`, `epochs`, `weights_fingerprint_before/after`,
+  `weights_changed` and `grad_norm_finite` per mode. The fingerprint covers
+  the parameters the mode actually trains (`lora_parameters()` for LoRA/QLoRA,
+  `named_parameters()` for full fine-tuning) — an earlier draft hashed only
+  `named_parameters()` and would have reported "weights unchanged" for both
+  adapter modes.
+* One `check_run` now gates every mode on: parameters on the device, finite
+  losses, a finite gradient norm, weights that actually moved (the optimizer
+  really stepped), `optimizer_steps >= required`, `micro_batches == batches`,
+  and `global_step == optimizer_steps`.
+* The checkpoint stage runs 4 batches with `checkpoint_every_steps = 1` and
+  requires at least two checkpoints.
+* A new `memory_after_cleanup` block records the counters after every model is
+  dropped and fails the report unless `live_buffers`/`allocated_bytes` returned
+  to the pre-training baseline with `accounting_errors == 0`.
+
+Nothing in the report fabricates a counter: every number comes from
+`TrainingRun`, `TrainingMetrics` or `t4_cuda::memory_stats()`.
+
 ## 6. Colab handoff (mandatory gate)
 
 Two equivalent entry points, both self-contained:
 
 * `scripts/phase23_colab.sh` — detects the GPU, verifies sm_75, checks
   `nvcc`, installs Rust 1.94 if needed, builds with `cuda-kernels`, runs
-  `cuda_validation` **with `--ignored`** (its tests are `#[ignore]`d; without
-  the flag the harness runs zero tests and still reports `ok`), then
+  `cuda_validation` **with `--ignored --test-threads=1`** (its tests are
+  `#[ignore]`d; without the flag the harness runs zero tests and still reports
+  `ok`, and the memory probe needs a quiescent allocator), then
   `gpu_smoke`, `gpu_phase3/6/7/8` and the strict Phase 23 suite with
-  `T4_REQUIRE_GPU=1`, then the training report. The summary prints exact
+  `T4_REQUIRE_GPU=1`, then the training report, then a Python verification
+  pass over that report. The summary prints exact
   `passed/failed/ignored/skipped` totals per suite and overall, and the run
   fails if anything is ignored or skipped — on a validated T4 host nothing may
   skip.
 * `notebooks/phase23_gpu_validation.ipynb` — the same steps as cells, with
   `subprocess.run(..., check=True)` so a failure marks the cell failed, a
-  JSON summary cell that asserts `status == "pass"`, and an artifacts cell
-  that packages the report for download.
+  JSON summary cell that asserts `status == "pass"` plus the per-mode
+  optimizer-step floors and the memory-after-cleanup block, and an artifacts
+  cell that packages the report for download.
+
+The script's last gate is `verify_report`: it re-reads the JSON and fails the
+run (nonzero exit) unless `status == "pass"`, every mode reached its optimizer
+floor with finite losses/gradients and moved weights, `micro_batches ==
+batches`, `memory_after_cleanup.returned_to_baseline` is true with
+`accounting_errors == 0`, and the checkpoint resumed. A zero exit from the
+binary alone is not enough.
 
 ```bash
 # on a Colab T4 runtime (or any sm_75 host with CUDA 12 + nvcc)
 git clone https://github.com/TinkerResearch/T4 && cd T4
 ./scripts/phase23_colab.sh
 
-# the two gates on their own, for a focused re-run:
+# the three gates on their own, for a focused re-run:
 T4_REQUIRE_GPU=1 cargo test --release -p t4-testsuite \
   --features t4-kernels/cuda-kernels --test gpu_phase23 \
   -- --nocapture --test-threads=1
+cargo test --release -p t4-testsuite --features t4-kernels/cuda-kernels \
+  --test cuda_validation -- --ignored --nocapture --test-threads=1
 cargo run --release -p t4-examples --features t4-kernels/cuda-kernels \
   --bin phase23_gpu_report -- --out phase23_gpu_report.json
 
-# the kernel suite (its tests are #[ignore]d — the flag is mandatory):
-cargo test --release -p t4-testsuite --features t4-kernels/cuda-kernels \
-  --test cuda_validation -- --ignored --nocapture
+# the CPU-side accounting and trainer regressions (no GPU needed):
+cargo test -p t4-cuda buffer::tests
+cargo test -p t4-trainer optimizer_steps_are_window_based_not_batch_based
 ```
 
-The report contains, per run: `params_on_device/params_total`, steps,
-per-step losses, tokens/sec, steps/sec, `t4_device_peak_bytes` (T4's own
-allocation counter — not total VRAM), the checkpoint round-trip result and a
-`failures` list. `nvidia-smi` numbers are printed alongside; they are the
-external VRAM measure.
+`cuda_validation`'s memory probe is self-serializing, so `--test-threads=1`
+is belt-and-braces; the flag is kept because a single device is shared anyway.
+
+#### Report schema (per training mode)
+
+| Field | Meaning |
+|-------|---------|
+| `batches` / `micro_batches` | training batches fed / micro-batches consumed (must match) |
+| `batch_size`, `gradient_accumulation`, `epochs` | the workload, recorded not assumed |
+| `optimizer_steps` (alias `steps_done`) | real AdamW updates |
+| `required_optimizer_steps` | the floor this mode must reach (3 / 2 / 2) |
+| `global_step` | trainer's global step (must equal `optimizer_steps`) |
+| `first_loss`, `last_loss`, `micro_losses`, `epoch_losses` | loss trace |
+| `losses_finite`, `grad_norm_finite`, `final_grad_norm` | numerical health |
+| `weights_fingerprint_before/after`, `weights_changed` | the optimizer really moved the weights |
+| `params_on_device/params_total`, `params_not_on_device` | device residency |
+| `tokens`, `tokens_per_sec`, `steps_per_sec`, `elapsed_secs` | throughput |
+| `t4_device_peak_bytes`, `t4_device_live_bytes`, `t4_device_live_buffers` | T4's own allocation counters (not total VRAM) |
+
+Top level: `status` (`pass` / `fail` / `not_run`), `failures`, `cuda`,
+`matmul`, `checkpoint`, and `memory_after_cleanup`
+(`returned_to_baseline`, `accounting_errors`, live/baseline counters).
+`nvidia-smi` numbers are printed alongside; they are the external VRAM
+measure.
 
 Phase 23 is **not** complete until that report is green on the T4.
 
@@ -399,8 +583,12 @@ Phase 23 is **not** complete until that report is green on the T4.
 
 ## 8. Remaining work
 
-1. Re-run the Colab gate after the Phase 23.1 checkpoint fix and record the
-   numbers (the last hardware run was 13/14 before it).
+1. Re-run the Colab gate after the Phase 23.2 fixes and record the numbers
+   (the last hardware run was: CUDA build, GPU smoke, phases 3/6/7/8 and
+   17/17 Phase 23 tests green, with `repeated_allocations_do_not_leak` and the
+   training report failing). Acceptance is 10/10 `cuda_validation`, 17/17
+   Phase 23, 3/2/2 optimizer updates, `status: "pass"` and memory back to
+   zero.
 2. Remove the per-launch synchronization (one stream, async launches, sync at
    the step boundary) once correctness is proven.
 3. F16 device tensors (halves both memory and bandwidth on a T4) with an f32

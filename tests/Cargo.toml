@@ -103,6 +103,10 @@ path = "integration/python_api.rs"
 name = "integration_python_rl_api"
 path = "integration/python_rl_api.rs"
 
+[[test]]
+name = "integration_phase23_workload"
+path = "integration/phase23_workload.rs"
+
 [dependencies]
 t4-core = { workspace = true }
 t4-tensor = { workspace = true }

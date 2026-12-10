@@ -17,6 +17,8 @@
 //! A skipped GPU test is never counted as a pass: without `--ignored` it
 //! is reported as ignored, not ok.
 
+use std::sync::{Mutex, MutexGuard};
+
 use t4_core::{DType, Error, Shape};
 use t4_cuda::{memory_stats, reset_memory_stats, CudaBuffer, CudaContext, CudaEvent, CudaStream};
 use t4_kernels::{
@@ -35,6 +37,17 @@ fn gpu() -> CudaContext {
         .expect("an NVIDIA GPU with a usable CUDA driver is required for --ignored GPU tests")
 }
 
+/// The tests in this binary share one GPU and one process-wide allocation
+/// counter. `repeated_allocations_do_not_leak` needs a quiescent allocator
+/// (its baseline is a hard zero), so the suite is serialized here instead of
+/// relying on the harness's thread count: `cargo test -- --ignored` must be
+/// safe on its own, without `--test-threads=1`.
+static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn gpu_lock() -> MutexGuard<'static, ()> {
+    GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn up(ctx: &CudaContext, t: &Tensor) -> CudaBuffer {
     CudaBuffer::from_tensor(ctx, &t.to_dtype(DType::F32).unwrap()).expect("upload")
 }
@@ -46,6 +59,7 @@ fn f32s(data: Vec<f64>, shape: Vec<usize>) -> Tensor {
 #[test]
 #[ignore = "requires NVIDIA GPU + cuda-kernels feature"]
 fn fill_and_sum_match_cpu() {
+    let _serial = gpu_lock();
     let ctx = gpu();
     let n = 1000usize;
     let buf = CudaBuffer::full_f32(&ctx, n, 1.25).unwrap();
@@ -63,6 +77,7 @@ fn fill_and_sum_match_cpu() {
 #[test]
 #[ignore = "requires NVIDIA GPU + cuda-kernels feature"]
 fn rmsnorm_matches_cpu_at_edge_dims() {
+    let _serial = gpu_lock();
     let ctx = gpu();
     for (rows, dim) in [(1usize, 1usize), (1, 7), (3, 33), (17, 64)] {
         let x = Tensor::rand(
@@ -86,6 +101,7 @@ fn rmsnorm_matches_cpu_at_edge_dims() {
 #[test]
 #[ignore = "requires NVIDIA GPU + cuda-kernels feature"]
 fn rope_and_softmax_match_cpu() {
+    let _serial = gpu_lock();
     let ctx = gpu();
     let (b, h, s, d) = (2usize, 4usize, 7usize, 32usize);
     let x = Tensor::rand(Shape::new(vec![b, h, s, d]).unwrap(), DType::F32, 5).unwrap();
@@ -110,6 +126,7 @@ fn rope_and_softmax_match_cpu() {
 #[test]
 #[ignore = "requires NVIDIA GPU + cuda-kernels feature"]
 fn swiglu_lora_and_matmul_match_cpu() {
+    let _serial = gpu_lock();
     let ctx = gpu();
     let n = 65usize;
     let gate = Tensor::rand(Shape::new(vec![n]).unwrap(), DType::F32, 7).unwrap();
@@ -155,6 +172,7 @@ fn swiglu_lora_and_matmul_match_cpu() {
 #[test]
 #[ignore = "requires NVIDIA GPU + cuda-kernels feature"]
 fn nf4_and_double_quant_dequant_match_cpu() {
+    let _serial = gpu_lock();
     let ctx = gpu();
     for (rows, cols, group) in [(1usize, 1usize, 1usize), (4, 7, 3), (8, 64, 16)] {
         let w = Tensor::rand(Shape::new(vec![rows, cols]).unwrap(), DType::F32, 21).unwrap();
@@ -203,6 +221,7 @@ fn nf4_and_double_quant_dequant_match_cpu() {
 #[test]
 #[ignore = "requires NVIDIA GPU + cuda-kernels feature"]
 fn flash_attention_matches_composite_and_gqa() {
+    let _serial = gpu_lock();
     let ctx = gpu();
     for (b, hq, hkv, s, dh) in [
         (1usize, 1usize, 1usize, 1usize, 8usize),
@@ -233,6 +252,7 @@ fn flash_attention_matches_composite_and_gqa() {
 #[test]
 #[ignore = "requires NVIDIA GPU + cuda-kernels feature"]
 fn adamw_matches_cpu_update() {
+    let _serial = gpu_lock();
     let ctx = gpu();
     let n = 257usize;
     let p0 = Tensor::rand(Shape::new(vec![n]).unwrap(), DType::F32, 41).unwrap();
@@ -264,6 +284,7 @@ fn adamw_matches_cpu_update() {
 #[test]
 #[ignore = "requires NVIDIA GPU + cuda-kernels feature"]
 fn invalid_inputs_return_errors_without_launching() {
+    let _serial = gpu_lock();
     let ctx = gpu();
     let small = CudaBuffer::alloc(&ctx, 4).unwrap();
     // rmsnorm with a buffer too small for rows x dim.
@@ -286,8 +307,11 @@ fn invalid_inputs_return_errors_without_launching() {
 #[test]
 #[ignore = "requires NVIDIA GPU + cuda-kernels feature"]
 fn repeated_allocations_do_not_leak() {
+    let _serial = gpu_lock();
     let ctx = gpu();
-    reset_memory_stats();
+    // A counter baseline needs a quiescent allocator: the serialization
+    // guard above guarantees no other test in this binary holds a buffer.
+    reset_memory_stats().expect("quiescent CUDA allocator baseline");
     {
         let mut keep = Vec::new();
         for i in 0..200 {
@@ -308,15 +332,29 @@ fn repeated_allocations_do_not_leak() {
         "allocated bytes after drop: {stats:?}"
     );
     assert_eq!(stats.total_allocations, 200);
+    assert_eq!(
+        stats.total_frees, 200,
+        "every recorded allocation must be freed once: {stats:?}"
+    );
+    assert_eq!(
+        stats.accounting_errors, 0,
+        "unbalanced free (underflow / failed cuMemFree): {stats:?}"
+    );
+    assert!(stats.peak_bytes > 0, "peak was never sampled: {stats:?}");
+    assert!(
+        stats.is_balanced(),
+        "memory accounting did not return to zero: {stats:?}"
+    );
     println!(
-        "PASS allocation leak probe (peak {} bytes, {} allocations)",
-        stats.peak_bytes, stats.total_allocations
+        "PASS allocation leak probe (peak {} bytes, {} allocations, {} frees)",
+        stats.peak_bytes, stats.total_allocations, stats.total_frees
     );
 }
 
 #[test]
 #[ignore = "requires NVIDIA GPU + cuda-kernels feature"]
 fn kernel_timing_report() {
+    let _serial = gpu_lock();
     let ctx = gpu();
     let stream = CudaStream::new(&ctx).unwrap();
     let (m, k, n) = (256usize, 256usize, 256usize);
