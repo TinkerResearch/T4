@@ -89,6 +89,15 @@ fn main() {
         );
     }
     println!("cargo:rustc-link-lib=dylib=cudart");
+
+    // nvcc compiles the host side of every kernel with the C++ compiler, so
+    // the archive references the C++ runtime (`__cxa_guard_*`,
+    // `__gxx_personality_v0`). Emit it as link metadata so every downstream
+    // test executable and binary links it too. Windows uses the MSVC runtime
+    // and macOS the system libc++, so only Linux needs libstdc++.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+    }
 }
 
 fn enabled(feature: &str) -> bool {
