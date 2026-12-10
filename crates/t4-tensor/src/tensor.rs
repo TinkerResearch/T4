@@ -382,24 +382,29 @@ impl Tensor {
 
     /// Logical (row-major) element access by flat index.
     pub(crate) fn get_flat(&self, flat: usize) -> f64 {
-        debug_assert!(flat < self.numel());
+        self.storage.get_f64(self.flat_offset(flat))
+    }
+
+    /// Logical (row-major) storage offset of flat index `f` (handles views).
+    pub(crate) fn flat_offset(&self, f: usize) -> usize {
+        debug_assert!(f < self.numel());
         if self.is_layout_contiguous() {
-            return self.storage.get_f64(self.offset + flat);
+            self.offset + f
+        } else {
+            let dims = self.shape.dims();
+            let mut idx = vec![0usize; dims.len()];
+            let mut rem = f;
+            for d in (0..dims.len()).rev() {
+                idx[d] = rem % dims[d];
+                rem /= dims[d];
+            }
+            self.offset
+                + idx
+                    .iter()
+                    .zip(self.strides.iter())
+                    .map(|(&i, &s)| i * s)
+                    .sum::<usize>()
         }
-        let dims = self.shape.dims();
-        let mut idx = vec![0usize; dims.len()];
-        let mut rem = flat;
-        for d in (0..dims.len()).rev() {
-            idx[d] = rem % dims[d];
-            rem /= dims[d];
-        }
-        let off = self.offset
-            + idx
-                .iter()
-                .zip(self.strides.iter())
-                .map(|(&i, &s)| i * s)
-                .sum::<usize>();
-        self.storage.get_f64(off)
     }
 
     /// Materialize the logical (row-major) content as f64.
@@ -411,6 +416,23 @@ impl Tensor {
                 .collect()
         } else {
             (0..self.numel()).map(|f| self.get_flat(f)).collect()
+        }
+    }
+
+    /// Materialize the logical (row-major) content as i64.
+    ///
+    /// Exact for every integer dtype, including i64 values above 2^53 that
+    /// [`Tensor::to_f64s`] cannot represent; float dtypes truncate.
+    pub fn to_i64s(&self) -> Vec<i64> {
+        if self.is_layout_contiguous() {
+            let end = self.offset + self.numel();
+            (self.offset..end)
+                .map(|i| self.storage.get_i64(i))
+                .collect()
+        } else {
+            (0..self.numel())
+                .map(|f| self.storage.get_i64(self.flat_offset(f)))
+                .collect()
         }
     }
 
@@ -445,8 +467,31 @@ impl Tensor {
             // Offset-only view: copy the used range to a fresh tensor.
             return Ok(self.to_contiguous_offset_zero());
         }
-        let data = self.to_f64s();
-        Tensor::from_storage(Storage::from_f64s(data, self.dtype()), self.shape.clone())
+        Ok(self.rematerialize())
+    }
+
+    /// Copy the logical elements into a fresh dense storage of the same
+    /// dtype. Exact for every dtype: a strided I64 tensor must not be routed
+    /// through `f64` (values above 2^53 would change), and F16/BF16 NaN
+    /// payloads must survive.
+    fn rematerialize(&self) -> Tensor {
+        let n = self.numel();
+        let at = |f: usize| self.flat_offset(f);
+        let storage = match self.storage.as_ref() {
+            Storage::F64(_) => Storage::F64(self.to_f64s()),
+            Storage::F32(_) => {
+                Storage::F32((0..n).map(|f| self.storage.get_f64(at(f)) as f32).collect())
+            }
+            Storage::F16(v) => Storage::F16((0..n).map(|f| v[at(f)]).collect()),
+            Storage::Bf16(v) => Storage::Bf16((0..n).map(|f| v[at(f)]).collect()),
+            Storage::I64(v) => Storage::I64((0..n).map(|f| v[at(f)]).collect()),
+            Storage::I32(v) => Storage::I32((0..n).map(|f| v[at(f)]).collect()),
+            Storage::I8(v) => Storage::I8((0..n).map(|f| v[at(f)]).collect()),
+            Storage::U8(v) => Storage::U8((0..n).map(|f| v[at(f)]).collect()),
+            Storage::Cuda(_) => unreachable!("device tensors take the device branch"),
+        };
+        Tensor::from_storage(storage, self.shape.clone())
+            .expect("contiguous rematerialization cannot fail")
     }
 
     /// Internal: an offset-0 contiguous tensor for offset-only views.
@@ -456,9 +501,7 @@ impl Tensor {
         if self.offset == 0 {
             return self.clone();
         }
-        let data = self.to_f64s();
-        Tensor::from_storage(Storage::from_f64s(data, self.dtype()), self.shape.clone())
-            .expect("contiguous rematerialization cannot fail")
+        self.rematerialize()
     }
 
     /// Materialize a contiguous-*layout* tensor (offset may be kept).
@@ -720,6 +763,7 @@ impl fmt::Display for Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use t4_core::F16;
 
     fn f32_vec(v: Vec<f32>) -> Tensor {
         let n = v.len();
@@ -786,6 +830,35 @@ mod tests {
         assert_eq!(p.to_f64s(), tt.to_f64s());
         assert!(t.transpose(0, 5).is_err());
         assert!(t.permute(vec![0, 0]).is_err());
+    }
+
+    #[test]
+    fn strided_views_rematerialize_without_narrowing() {
+        // i64 above 2^53 is not representable in f64; materializing a
+        // strided view must not route through f64.
+        let vals = vec![i64::MAX, 1, (1i64 << 53) + 1, 2, -3, i64::MIN];
+        let t = Tensor::from_storage(Storage::I64(vals.clone()), Shape::new(vec![2, 3]).unwrap())
+            .unwrap();
+        let view = t.t().unwrap();
+        let dense = view.to_contiguous().unwrap();
+        assert_eq!(dense.dims(), &[3, 2]);
+        assert_eq!(dense.storage().dtype(), DType::I64);
+        assert_eq!(dense.to_i64s(), view.to_i64s());
+        assert!(dense.to_i64s().contains(&i64::MAX));
+
+        // F16 NaN payloads and -0.0 survive a strided materialization.
+        let bits = [0x7C01u16, 0x3C00, 0x8000, 0x0001, 0xFC00, 0x0000];
+        let t = Tensor::from_storage(
+            Storage::F16(bits.iter().map(|&b| F16::from_bits(b)).collect()),
+            Shape::new(vec![2, 3]).unwrap(),
+        )
+        .unwrap();
+        let dense = t.t().unwrap().to_contiguous().unwrap();
+        let got: Vec<u16> = match dense.storage() {
+            Storage::F16(v) => v.iter().map(|x| x.to_bits()).collect(),
+            other => panic!("dtype changed to {:?}", other.dtype()),
+        };
+        assert_eq!(got, vec![0x7C01, 0x0001, 0x3C00, 0xFC00, 0x8000, 0x0000]);
     }
 
     #[test]

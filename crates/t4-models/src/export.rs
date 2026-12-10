@@ -113,7 +113,10 @@ pub fn to_safetensors(model: &CausalLM, dir: &str) -> Result<ExportReport> {
         if cfg.tie_word_embeddings && name == "lm_head.weight" {
             continue; // the tied duplicate is not stored, by HF convention
         }
-        let t = w.data().to_dtype(DType::F32)?;
+        // Export is a host-side boundary: a device-resident model is
+        // downloaded here (exactly once per tensor) before the dtype cast,
+        // because `to_dtype` refuses to reinterpret device storage.
+        let t = w.data().to_cpu()?.to_dtype(DType::F32)?;
         parameters += t.numel();
         tensor_bytes += t.numel() * 4;
         tensors.push((name, t));
@@ -347,7 +350,7 @@ pub fn to_gguf(model: &CausalLM, path: &str, name: &str, f16: bool) -> Result<Ex
             continue; // tied: one copy, under the embedding's name
         }
         let gguf_name = hf_name_to_gguf(&hf_name, cfg)?;
-        let t = var.data().to_dtype(dtype)?;
+        let t = var.data().to_cpu()?.to_dtype(dtype)?;
         parameters += t.numel();
         tensor_bytes += t.numel() * dtype.size_bytes();
         w.add_tensor(&gguf_name, &t)?;

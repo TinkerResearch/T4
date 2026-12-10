@@ -367,27 +367,6 @@ impl Tensor {
         Tensor::from_f64s(out, Shape::new(lead)?, self.dtype())
     }
 
-    /// Logical (row-major) storage offset of flat index `f`.
-    fn flat_offset(&self, f: usize) -> usize {
-        if self.is_layout_contiguous() {
-            self.offset() + f
-        } else {
-            let dims = self.dims();
-            let mut idx = vec![0usize; dims.len()];
-            let mut rem = f;
-            for d in (0..dims.len()).rev() {
-                idx[d] = rem % dims[d];
-                rem /= dims[d];
-            }
-            self.offset()
-                + idx
-                    .iter()
-                    .zip(self.strides())
-                    .map(|(&i, &s)| i * s)
-                    .sum::<usize>()
-        }
-    }
-
     /// Broadcast a size-1 (or missing) `axis` to `times`, producing a new
     /// tensor: the inverse of reduction. `axis` may equal the tensor rank
     /// (append) or be an existing size-1 dim.

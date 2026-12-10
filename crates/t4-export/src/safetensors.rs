@@ -332,65 +332,88 @@ pub(crate) fn storage_from_le_bytes(dt: DType, bytes: &[u8]) -> Result<Storage> 
     })
 }
 
-/// Little-endian bytes of a tensor's contiguous elements.
+/// Little-endian bytes of a tensor's logical elements, in its own dtype.
 ///
-/// F16/BF16 go through f64 -> f32 -> bits, which is bit-exact for all
-/// non-NaN values (an f16 value round-trips its own bits through the wider
-/// formats); NaN payloads are not preserved.
+/// The checkpoint boundary is the only place a device-resident tensor is
+/// brought to the host: safetensors is a host byte format, so
+/// [`Tensor::to_cpu`] downloads once here and the encoding below is exact
+/// for every supported dtype. The header dtype always names the width of
+/// the bytes emitted — nothing is widened through `f64` to fake another
+/// width (an `F32` payload stays 4 bytes, an `I64` value keeps all 64 bits,
+/// and F16/BF16 keep their raw bit patterns).
 pub(crate) fn le_bytes_of(t: &Tensor) -> Result<Vec<u8>> {
     let dt = t.dtype();
     let numel = t.numel();
-    let src = t.to_contiguous()?;
-    let st = src.storage();
+    let host = t.to_cpu()?;
     let mut out = Vec::with_capacity(numel * dt.size_bytes());
     match dt {
         DType::F64 => {
-            for v in st.as_f64_slice().ok_or_else(dtype_err)? {
+            let src = host.to_contiguous()?;
+            for v in element_window(src.storage().as_f64_slice(), &src, dt)? {
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
         DType::F32 => {
-            for v in st.as_f32_slice().ok_or_else(dtype_err)? {
+            let src = host.to_contiguous()?;
+            for v in element_window(src.storage().as_f32_slice(), &src, dt)? {
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
         DType::F16 => {
-            for i in 0..numel {
-                let bits = t4_core::F16::from_f32(st.get_f64(i) as f32).to_bits();
-                out.extend_from_slice(&bits.to_le_bytes());
+            let src = host.to_contiguous()?;
+            for v in element_window(src.storage().as_f16_slice(), &src, dt)? {
+                out.extend_from_slice(&v.to_bits().to_le_bytes());
             }
         }
         DType::Bf16 => {
-            for i in 0..numel {
-                let bits = t4_core::Bf16::from_f32(st.get_f64(i) as f32).to_bits();
-                out.extend_from_slice(&bits.to_le_bytes());
+            let src = host.to_contiguous()?;
+            for v in element_window(src.storage().as_bf16_slice(), &src, dt)? {
+                out.extend_from_slice(&v.to_bits().to_le_bytes());
             }
         }
         DType::I64 => {
-            for i in 0..numel {
-                let v = st.get_i64(i);
+            let src = host.to_contiguous()?;
+            for v in element_window(src.storage().as_i64_slice(), &src, dt)? {
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
         DType::I32 => {
-            for i in 0..numel {
-                let v = st.get_i64(i) as i32;
+            let src = host.to_contiguous()?;
+            for v in element_window(src.storage().as_i32_slice(), &src, dt)? {
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
-        DType::I8 | DType::U8 => {
-            for i in 0..numel {
-                out.push(st.get_i64(i) as u8);
+        DType::I8 => {
+            let src = host.to_contiguous()?;
+            for v in element_window(src.storage().as_i8_slice(), &src, dt)? {
+                out.push(*v as u8);
+            }
+        }
+        DType::U8 => {
+            let src = host.to_contiguous()?;
+            for v in element_window(src.storage().as_u8_slice(), &src, dt)? {
+                out.push(*v);
             }
         }
     }
     Ok(out)
 }
 
-fn dtype_err() -> Error {
-    Error::InvalidArgument(
-        "safetensors: storage/dtype inconsistency (f64 slice unavailable)".into(),
-    )
+/// The `numel` elements of a contiguous host tensor, sliced by offset.
+fn element_window<'a, T>(slice: Option<&'a [T]>, t: &Tensor, dt: DType) -> Result<&'a [T]> {
+    let start = t.offset();
+    slice
+        .and_then(|s| s.get(start..start + t.numel()))
+        .ok_or_else(|| dtype_err(t, dt))
+}
+
+fn dtype_err(t: &Tensor, dt: DType) -> Error {
+    Error::InvalidArgument(format!(
+        "safetensors: storage/dtype inconsistency: tensor dtype {dt:?} but its storage holds \
+         {:?} on {}",
+        t.storage().dtype(),
+        t.device()
+    ))
 }
 
 #[cfg(test)]
@@ -673,5 +696,151 @@ mod tests {
         );
         let file = read_bytes(&bytes).unwrap();
         assert_eq!(file.tensors.len(), 2);
+    }
+
+    // ---- device-backed storage (checkpoint boundary) -------------------------
+
+    /// Hardware stand-in for the device-storage serialization path: it
+    /// reports `Device::Cuda` and hands back the bytes a real buffer would
+    /// download. A checkpoint save involves no kernel, so this drives the
+    /// production `to_cpu` -> `le_bytes_of` path; the driver-backed variant
+    /// is `tests/gpu/gpu_phase23.rs`.
+    struct HostBackedDeviceBuffer {
+        vals: Vec<f32>,
+    }
+
+    impl t4_tensor::DeviceBuffer for HostBackedDeviceBuffer {
+        fn len(&self) -> usize {
+            self.vals.len()
+        }
+        fn dtype(&self) -> DType {
+            DType::F32
+        }
+        fn device(&self) -> t4_core::Device {
+            t4_core::Device::Cuda { index: 0 }
+        }
+        fn download_f32(&self) -> Result<Vec<f32>> {
+            Ok(self.vals.clone())
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn device_tensor(vals: Vec<f32>, dims: Vec<usize>) -> Tensor {
+        let buf: std::sync::Arc<dyn t4_tensor::DeviceBuffer> =
+            std::sync::Arc::new(HostBackedDeviceBuffer { vals });
+        Tensor::from_cuda(buf, Shape::new(dims).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn device_tensor_is_downloaded_at_the_serialization_boundary() {
+        let t = device_tensor(vec![0.5, -1.25, 3.0, 0.0, -0.0, 7.5], vec![2, 3]);
+        assert_eq!(t.device(), t4_core::Device::Cuda { index: 0 });
+        let bytes = write_bytes(&[("w".into(), t)], None).unwrap();
+        let file = read_bytes(&bytes).unwrap();
+        let (name, got) = &file.tensors[0];
+        assert_eq!(name, "w");
+        assert_eq!(got.dtype(), DType::F32, "the file dtype must stay F32");
+        assert_eq!(got.dims(), &[2, 3]);
+        assert_eq!(got.device(), t4_core::Device::Cpu);
+        assert_eq!(got.to_f64s(), vec![0.5, -1.25, 3.0, 0.0, -0.0, 7.5]);
+        assert!(
+            got.to_f64s()[4].is_sign_negative(),
+            "negative zero lost its sign"
+        );
+        let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+        assert_eq!(
+            bytes.len(),
+            8 + header_len + 6 * 4,
+            "F32 payload must be 4 bytes per element, not an f64 widening"
+        );
+    }
+
+    #[test]
+    fn device_view_serializes_logical_order() {
+        let t = device_tensor(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], vec![2, 3]);
+        let view = t.transpose(0, 1).unwrap();
+        assert_eq!(view.device(), t4_core::Device::Cuda { index: 0 });
+        let file = read_bytes(&write_bytes(&[("v".into(), view)], None).unwrap()).unwrap();
+        let got = &file.tensors[0].1;
+        assert_eq!(got.dims(), &[3, 2]);
+        assert_eq!(
+            got.to_f64s(),
+            vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0],
+            "a strided device view must serialize its logical order"
+        );
+    }
+
+    #[test]
+    fn strided_host_tensor_writes_logical_values() {
+        let t = f32s((0..6).map(|i| i as f64).collect(), vec![2, 3]);
+        let view = t.transpose(0, 1).unwrap();
+        let file = read_bytes(&write_bytes(&[("v".into(), view)], None).unwrap()).unwrap();
+        assert_eq!(file.tensors[0].1.dims(), &[3, 2]);
+        assert_eq!(
+            file.tensors[0].1.to_f64s(),
+            vec![0.0, 3.0, 1.0, 4.0, 2.0, 5.0]
+        );
+    }
+
+    #[test]
+    fn integer_and_float_payloads_keep_every_bit() {
+        // i64 values above 2^53 are not representable in f64: widening
+        // through f64 (the old path) silently changed them.
+        let i64_vals = vec![
+            i64::MAX,
+            i64::MIN,
+            (1i64 << 53) + 1,
+            -((1i64 << 53) + 1),
+            0,
+            -1,
+        ];
+        let t = Tensor::from_storage(
+            Storage::I64(i64_vals.clone()),
+            Shape::new(vec![i64_vals.len()]).unwrap(),
+        )
+        .unwrap();
+        let file = read_bytes(&write_bytes(&[("i".into(), t)], None).unwrap()).unwrap();
+        let got = &file.tensors[0].1;
+        assert_eq!(got.dtype(), DType::I64);
+        assert_eq!(got.to_i64s(), i64_vals);
+
+        // F16/BF16 raw bit patterns: NaN payloads, -0.0, subnormals, Inf.
+        for (dt, bits) in [
+            (DType::F16, vec![0x7C01u16, 0x8000, 0x0001, 0x3C00, 0xFC00]),
+            (DType::Bf16, vec![0x7F81u16, 0x8000, 0x0001, 0x3F80, 0xFF80]),
+        ] {
+            let storage = match dt {
+                DType::F16 => {
+                    Storage::F16(bits.iter().map(|&b| t4_core::F16::from_bits(b)).collect())
+                }
+                DType::Bf16 => {
+                    Storage::Bf16(bits.iter().map(|&b| t4_core::Bf16::from_bits(b)).collect())
+                }
+                _ => unreachable!(),
+            };
+            let t = Tensor::from_storage(storage, Shape::new(vec![bits.len()]).unwrap()).unwrap();
+            let file = read_bytes(&write_bytes(&[("x".into(), t)], None).unwrap()).unwrap();
+            let got = &file.tensors[0].1;
+            assert_eq!(got.dtype(), dt);
+            let got_bits: Vec<u16> = match got.storage() {
+                Storage::F16(v) => v.iter().map(|x| x.to_bits()).collect(),
+                Storage::Bf16(v) => v.iter().map(|x| x.to_bits()).collect(),
+                _ => panic!("round trip changed the storage variant"),
+            };
+            assert_eq!(got_bits, bits, "{dt:?} bit patterns changed");
+        }
+
+        // I8 keeps its two's-complement bytes.
+        let t = Tensor::from_storage(
+            Storage::I8(vec![-128, -1, 0, 127]),
+            Shape::new(vec![4]).unwrap(),
+        )
+        .unwrap();
+        let file = read_bytes(&write_bytes(&[("b".into(), t)], None).unwrap()).unwrap();
+        let got = &file.tensors[0].1;
+        assert_eq!(got.dtype(), DType::I8);
+        assert_eq!(got.to_i64s(), vec![-128, -1, 0, 127]);
     }
 }

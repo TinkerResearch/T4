@@ -84,6 +84,12 @@ fixture for the CLI, Studio and tests; keep it small (2 layers, hidden
 ## Gotchas
 
 - `t4-memory` tests share global pool stats; they take a mutex guard.
+- Checkpoints and exports are host boundaries: `safetensors::le_bytes_of`
+  calls `Tensor::to_cpu()` once per tensor and then encodes the tensor's own
+  dtype (F16/BF16 raw bits, integers via `to_i64s`), so nothing is widened
+  through f64. `Tensor::to_dtype` refuses device storage, so export paths
+  (`t4_models::export`, `Vlm::save_vision_checkpoint`) must `to_cpu()` first.
+  Training and AdamW stay device-resident; only save/load crosses the bus.
 - CUDA kernel launch wrappers return a **flat** f32 buffer, while the CPU
   references keep the logical shape. GPU tests compare the two with
   `t4_testsuite::gpu::assert_flat_matches`, which asserts the flat output

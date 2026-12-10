@@ -27,3 +27,6 @@ scratch/
 
 # Tauri generated ACL schemas
 crates/t4-studio/gen/
+
+# Phase 23 GPU validation report (scripts/phase23_colab.sh default output)
+phase23_gpu_report.json
