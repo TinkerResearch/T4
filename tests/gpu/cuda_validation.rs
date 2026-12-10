@@ -28,6 +28,7 @@ use t4_quant::{
 };
 use t4_tensor::nn as tnn;
 use t4_tensor::Tensor;
+use t4_testsuite::gpu::assert_flat_matches;
 
 fn gpu() -> CudaContext {
     CudaContext::new(0)
@@ -36,12 +37,6 @@ fn gpu() -> CudaContext {
 
 fn up(ctx: &CudaContext, t: &Tensor) -> CudaBuffer {
     CudaBuffer::from_tensor(ctx, &t.to_dtype(DType::F32).unwrap()).expect("upload")
-}
-
-fn u8_bytes(t: &Tensor) -> Vec<u8> {
-    // I8 and U8 have the same width; the kernel reads raw bytes, so a
-    // numeric widening round-trip is exact for both.
-    t.to_f64s().iter().map(|x| *x as u8).collect()
 }
 
 fn f32s(data: Vec<f64>, shape: Vec<usize>) -> Tensor {
@@ -83,10 +78,7 @@ fn rmsnorm_matches_cpu_at_edge_dims() {
         let out = CudaBuffer::alloc(&ctx, rows * dim * 4).unwrap();
         rmsnorm_f32(&dx, &dw, &out, rows, dim, 1e-6).unwrap();
         let got = out.to_host_tensor_f32(rows * dim).unwrap();
-        assert!(
-            got.allclose(&reference, 1e-4, 1e-5).unwrap(),
-            "rmsnorm mismatch at ({rows},{dim})"
-        );
+        assert_flat_matches(&got, &reference, 1e-4, 1e-5, "rmsnorm");
     }
     println!("PASS rmsnorm edge dims");
 }
@@ -102,10 +94,7 @@ fn rope_and_softmax_match_cpu() {
     let out = CudaBuffer::alloc(&ctx, b * h * s * d * 4).unwrap();
     rope_f32(&dx, &out, b, h, s, d, 10000.0).unwrap();
     let got = out.to_host_tensor_f32(b * h * s * d).unwrap();
-    assert!(
-        got.allclose(&reference, 1e-4, 1e-5).unwrap(),
-        "rope mismatch"
-    );
+    assert_flat_matches(&got, &reference, 1e-4, 1e-5, "rope");
 
     let (rows, dim) = (5usize, 17usize);
     let x = Tensor::rand(Shape::new(vec![rows, dim]).unwrap(), DType::F32, 6).unwrap();
@@ -114,10 +103,7 @@ fn rope_and_softmax_match_cpu() {
     let out = CudaBuffer::alloc(&ctx, rows * dim * 4).unwrap();
     softmax_f32(&dx, &out, rows, dim).unwrap();
     let got = out.to_host_tensor_f32(rows * dim).unwrap();
-    assert!(
-        got.allclose(&reference, 1e-4, 1e-5).unwrap(),
-        "softmax mismatch"
-    );
+    assert_flat_matches(&got, &reference, 1e-4, 1e-5, "softmax");
     println!("PASS rope/softmax");
 }
 
@@ -134,10 +120,7 @@ fn swiglu_lora_and_matmul_match_cpu() {
     let out = CudaBuffer::alloc(&ctx, n * 4).unwrap();
     swiglu_f32(&dg, &du, &out, n).unwrap();
     let got = out.to_host_tensor_f32(n).unwrap();
-    assert!(
-        got.allclose(&reference, 1e-4, 1e-5).unwrap(),
-        "swiglu mismatch"
-    );
+    assert_flat_matches(&got, &reference, 1e-4, 1e-5, "swiglu");
 
     let base = f32s((0..n).map(|i| i as f64 / 10.0).collect(), vec![n]);
     let delta = f32s((0..n).map(|i| (i % 7) as f64).collect(), vec![n]);
@@ -147,10 +130,7 @@ fn swiglu_lora_and_matmul_match_cpu() {
     let out = CudaBuffer::alloc(&ctx, n * 4).unwrap();
     lora_add_f32(&db, &dd, &out, 0.5, n).unwrap();
     let got = out.to_host_tensor_f32(n).unwrap();
-    assert!(
-        got.allclose(&reference, 1e-4, 1e-5).unwrap(),
-        "lora_add mismatch"
-    );
+    assert_flat_matches(&got, &reference, 1e-4, 1e-5, "lora_add");
 
     for (m, k, n) in [(1usize, 1usize, 1usize), (3, 5, 7), (33, 17, 65)] {
         let a = Tensor::rand(Shape::new(vec![m, k]).unwrap(), DType::F32, 11).unwrap();
@@ -161,9 +141,12 @@ fn swiglu_lora_and_matmul_match_cpu() {
         let dc = CudaBuffer::alloc(&ctx, m * n * 4).unwrap();
         matmul_f32(&da, &db, &dc, m, k, n).unwrap();
         let got = dc.to_host_tensor_f32(m * n).unwrap();
-        assert!(
-            got.allclose(&reference, 1e-3, 1e-4).unwrap(),
-            "matmul mismatch at ({m},{k},{n})"
+        assert_flat_matches(
+            &got,
+            &reference,
+            1e-3,
+            1e-4,
+            &format!("matmul at ({m},{k},{n})"),
         );
     }
     println!("PASS swiglu/lora/matmul");
@@ -177,20 +160,23 @@ fn nf4_and_double_quant_dequant_match_cpu() {
         let w = Tensor::rand(Shape::new(vec![rows, cols]).unwrap(), DType::F32, 21).unwrap();
         let q = quantize_4bit(&w, FourBitScheme::Nf4, group).unwrap();
         let reference = dequantize_4bit(&q).unwrap();
-        let payload = CudaBuffer::from_bytes(&ctx, &u8_bytes(&q.payload)).unwrap();
+        let payload = CudaBuffer::from_tensor(&ctx, &q.payload).unwrap();
         let scales = up(&ctx, &q.scales);
         let out = CudaBuffer::alloc(&ctx, rows * cols * 4).unwrap();
         dequant_nf4_f32(&payload, &scales, &out, rows, cols, group).unwrap();
         let got = out.to_host_tensor_f32(rows * cols).unwrap();
-        assert!(
-            got.allclose(&reference, 1e-4, 1e-5).unwrap(),
-            "nf4 dequant mismatch at ({rows},{cols},{group})"
+        assert_flat_matches(
+            &got,
+            &reference,
+            1e-4,
+            1e-5,
+            &format!("nf4 dequant at ({rows},{cols},{group})"),
         );
 
         let qd = quantize_4bit_dq(&w, FourBitScheme::Nf4, group).unwrap();
         let reference = dequantize_4bit_dq(&qd).unwrap();
-        let payload = CudaBuffer::from_bytes(&ctx, &u8_bytes(&qd.base.payload)).unwrap();
-        let codes = CudaBuffer::from_bytes(&ctx, &u8_bytes(&qd.dq.codes)).unwrap();
+        let payload = CudaBuffer::from_tensor(&ctx, &qd.base.payload).unwrap();
+        let codes = CudaBuffer::from_tensor(&ctx, &qd.dq.codes).unwrap();
         let out = CudaBuffer::alloc(&ctx, rows * cols * 4).unwrap();
         dequant_nf4_dq_f32(
             &payload,
@@ -203,9 +189,12 @@ fn nf4_and_double_quant_dequant_match_cpu() {
         )
         .unwrap();
         let got = out.to_host_tensor_f32(rows * cols).unwrap();
-        assert!(
-            got.allclose(&reference, 1e-3, 1e-4).unwrap(),
-            "dq dequant mismatch at ({rows},{cols},{group})"
+        assert_flat_matches(
+            &got,
+            &reference,
+            1e-3,
+            1e-4,
+            &format!("dq dequant at ({rows},{cols},{group})"),
         );
     }
     println!("PASS nf4/DQ dequant");
@@ -230,9 +219,12 @@ fn flash_attention_matches_composite_and_gqa() {
         let out = CudaBuffer::alloc(&ctx, b * hq * s * dh * 4).unwrap();
         flash_attn_f32(&dq, &dk, &dv, &out, b, hq, hkv, s, dh, true).unwrap();
         let got = out.to_host_tensor_f32(b * hq * s * dh).unwrap();
-        assert!(
-            got.allclose(&reference, 1e-3, 1e-4).unwrap(),
-            "flash attention mismatch at b={b} hq={hq} hkv={hkv} s={s} dh={dh}"
+        assert_flat_matches(
+            &got,
+            &reference,
+            1e-3,
+            1e-4,
+            &format!("flash attention at b={b} hq={hq} hkv={hkv} s={s} dh={dh}"),
         );
     }
     println!("PASS flash attention");

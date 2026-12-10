@@ -84,6 +84,14 @@ fixture for the CLI, Studio and tests; keep it small (2 layers, hidden
 ## Gotchas
 
 - `t4-memory` tests share global pool stats; they take a mutex guard.
+- CUDA kernel launch wrappers return a **flat** f32 buffer, while the CPU
+  references keep the logical shape. GPU tests compare the two with
+  `t4_testsuite::gpu::assert_flat_matches`, which asserts the flat output
+  contract and equal element counts before reshaping; do not hand-roll
+  shape-checks or compare the tensors directly with `allclose`.
+- `CudaBuffer::from_tensor` accepts F32 tensors and the **raw bytes** of
+  I8/U8 tensors (packed NF4 payloads, INT8 double-quant scale codes). Never
+  widen packed codes through f32/f64 to upload them.
 - `Trainer::train_with_callback` reports per micro-batch progress and
   honors `TrainControl::Stop`; the final checkpoint is still written.
 - Safetensors exports copy the tokenizer via

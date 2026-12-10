@@ -9,4 +9,5 @@
 //! * `tests/gpu` — GPU tests that skip (with an explicit reason) when no
 //!   NVIDIA driver is present.
 
+pub mod gpu;
 pub mod mlp;
