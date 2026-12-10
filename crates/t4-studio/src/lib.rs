@@ -68,3 +68,20 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running T4 Studio");
 }
+
+/// Tauri cannot read the workspace-inherited `version.workspace = true`, so the
+/// bundle version is a literal in `tauri.conf.json` and drifts silently: the
+/// v1.0.4 release shipped `T4.Studio_1.0.3_*` bundles next to a 1.0.4 CLI.
+#[cfg(test)]
+mod release_meta {
+    #[test]
+    fn tauri_bundle_version_matches_the_crate_version() {
+        let conf = include_str!("../tauri.conf.json");
+        let expected = format!("\"version\": \"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(
+            conf.contains(&expected),
+            "crates/t4-studio/tauri.conf.json must declare {expected}; the desktop \
+             bundles would otherwise carry a stale version"
+        );
+    }
+}
