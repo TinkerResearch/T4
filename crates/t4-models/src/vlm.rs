@@ -792,11 +792,11 @@ impl Vlm {
         std::fs::write(&cfg_path, cfg_json).map_err(|e| Error::Io(format!("{cfg_path}: {e}")))?;
         let mut tensors: Vec<(String, Tensor)> = Vec::new();
         for (n, w) in self.vision.named_parameters() {
-            tensors.push((n, w.data().to_dtype(DType::F32)?));
+            tensors.push((n, w.data().to_cpu()?.to_dtype(DType::F32)?));
         }
         tensors.push((
             "vlm.projector.weight".into(),
-            self.projector.data().to_dtype(DType::F32)?,
+            self.projector.data().to_cpu()?.to_dtype(DType::F32)?,
         ));
         t4_export::safetensors::write_file(&format!("{dir}/vision.safetensors"), &tensors, None)?;
         Ok(())

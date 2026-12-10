@@ -24,7 +24,7 @@ use t4_models::qlora::{enable_qlora, QloraConfig};
 use t4_models::{demo, from_pretrained, CausalLM};
 use t4_optim::{AdamW, Optimizer};
 use t4_quant::FourBitScheme;
-use t4_tensor::Tensor;
+use t4_tensor::{Storage, Tensor};
 use t4_trainer::{
     latest_checkpoint, restore_checkpoint, LrSchedule, Trainer, TrainerConfig, TrainingBatch,
     TrainingMode,
@@ -666,6 +666,201 @@ fn gpu_checkpoint_round_trip_restores_device_state() {
     let refs: Vec<&Var> = params.iter().collect();
     opt.step(&refs).unwrap();
     assert_all_params_on(&fresh, dev, "after resumed step");
+}
+
+// ---------------------------------------------------------------------------
+// 9b. Checkpoint serialization: device tensors, dtypes, multi-step saves
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gpu_checkpoint_serializes_cuda_f32_tensor() {
+    let dev = gpu_or_skip!();
+    let dir = scratch("tensor_ckpt");
+    let path = dir.0.join("tensor.safetensors");
+
+    let host = Tensor::rand(Shape::new(vec![4, 3]).unwrap(), DType::F32, 77).unwrap();
+    let on_device = host.to_device(dev).unwrap();
+    assert_eq!(on_device.device(), dev);
+    let expected = host.to_f64s();
+
+    t4_export::safetensors::write_file(
+        path.to_str().unwrap(),
+        &[("w".to_string(), on_device)],
+        None,
+    )
+    .unwrap();
+
+    let file = t4_export::safetensors::read_file(path.to_str().unwrap()).unwrap();
+    let (name, saved) = &file.tensors[0];
+    assert_eq!(name, "w");
+    assert_eq!(
+        saved.dtype(),
+        DType::F32,
+        "the checkpoint must keep the tensor's F32 dtype"
+    );
+    assert_eq!(saved.dims(), &[4, 3], "shape changed on save");
+    assert_eq!(saved.device(), Device::Cpu, "checkpoints are host files");
+    assert_eq!(
+        saved.to_f64s(),
+        expected,
+        "CUDA f32 payload changed on save"
+    );
+
+    // Restoring to CUDA is explicit and keeps values, shape and dtype.
+    let restored = saved.to_device(dev).unwrap();
+    assert_eq!(restored.device(), dev);
+    assert_eq!(restored.dtype(), DType::F32);
+    assert_eq!(restored.dims(), &[4, 3]);
+    assert_eq!(restored.to_f64s(), expected);
+
+    // A strided device view serializes its logical order.
+    let view_src = Tensor::rand(Shape::new(vec![2, 3]).unwrap(), DType::F32, 78)
+        .unwrap()
+        .to_device(dev)
+        .unwrap();
+    let view = view_src.transpose(0, 1).unwrap();
+    assert_eq!(view.device(), dev);
+    let view_path = dir.0.join("view.safetensors");
+    t4_export::safetensors::write_file(
+        view_path.to_str().unwrap(),
+        &[("v".to_string(), view.clone())],
+        None,
+    )
+    .unwrap();
+    let file = t4_export::safetensors::read_file(view_path.to_str().unwrap()).unwrap();
+    assert_eq!(file.tensors[0].1.dims(), &[3, 2]);
+    assert_eq!(file.tensors[0].1.to_f64s(), view.to_f64s());
+}
+
+#[test]
+fn gpu_checkpoint_dtype_coverage_and_explicit_unsupported_errors() {
+    let dev = gpu_or_skip!();
+    let dir = scratch("dtype_ckpt");
+
+    // The device engine is F32-only. F64/I64 uploads must be refused with a
+    // clear error, never silently narrowed to f32.
+    let f64_host =
+        Tensor::from_f64s(vec![1.5, -2.25], Shape::new(vec![2]).unwrap(), DType::F64).unwrap();
+    let err = f64_host
+        .to_device(dev)
+        .expect_err("F64 CUDA storage is unsupported; to_device must refuse it");
+    assert!(
+        err.to_string().contains("F32"),
+        "the F64-on-CUDA error must name the supported dtype: {err}"
+    );
+    let i64_host =
+        Tensor::from_storage(Storage::I64(vec![1, 2]), Shape::new(vec![2]).unwrap()).unwrap();
+    assert!(
+        i64_host.to_device(dev).is_err(),
+        "I64 CUDA storage is unsupported; to_device must refuse it"
+    );
+
+    // Those dtypes still round-trip through the checkpoint writer with
+    // their own width (F64 optimizer moments, I64 step counters).
+    let f64_vals = vec![0.1, -0.1, 1.0 / 3.0];
+    let i64_vals = vec![i64::MAX, (1i64 << 53) + 1, -1];
+    let f64_t = Tensor::from_f64s(
+        f64_vals.clone(),
+        Shape::new(vec![f64_vals.len()]).unwrap(),
+        DType::F64,
+    )
+    .unwrap();
+    let i64_t = Tensor::from_storage(
+        Storage::I64(i64_vals.clone()),
+        Shape::new(vec![i64_vals.len()]).unwrap(),
+    )
+    .unwrap();
+    let path = dir.0.join("dtypes.safetensors");
+    t4_export::safetensors::write_file(
+        path.to_str().unwrap(),
+        &[("f64".to_string(), f64_t), ("i64".to_string(), i64_t)],
+        None,
+    )
+    .unwrap();
+    let file = t4_export::safetensors::read_file(path.to_str().unwrap()).unwrap();
+    let by_name: std::collections::HashMap<&str, &Tensor> =
+        file.tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
+    let got_f64 = by_name.get("f64").expect("f64 tensor missing");
+    assert_eq!(got_f64.dtype(), DType::F64);
+    assert_eq!(got_f64.to_f64s(), f64_vals);
+    let got_i64 = by_name.get("i64").expect("i64 tensor missing");
+    assert_eq!(got_i64.dtype(), DType::I64);
+    assert_eq!(
+        got_i64.to_i64s(),
+        i64_vals,
+        "i64 values above 2^53 must keep every bit"
+    );
+}
+
+#[test]
+fn gpu_checkpoint_after_multiple_optimizer_steps_round_trips() {
+    let dev = gpu_or_skip!();
+    let dir = scratch("multi_step_ckpt");
+    let (_model_dir, mut model) = demo_model("multi_step_src");
+    model.to_device(dev).unwrap();
+    let out = dir.0.join("run");
+    let mut cfg = full_ft_config(1e-2, 2);
+    cfg.checkpoint_every_steps = Some(1);
+    let trainer = Trainer::new(cfg);
+    let run = trainer
+        .train_supervised(&mut model, &batches(3), Some(out.to_str().unwrap()))
+        .unwrap();
+    assert!(
+        run.steps_done >= 4,
+        "the multi-step run took only {} steps",
+        run.steps_done
+    );
+    assert_eq!(
+        run.checkpoints.len(),
+        run.steps_done,
+        "checkpoint_every_steps=1 must write one checkpoint per optimizer step"
+    );
+    let trained = params_snapshot(&model);
+    let last = run
+        .checkpoints
+        .last()
+        .cloned()
+        .expect("the run wrote no checkpoint");
+
+    let (_fresh_dir, mut fresh) = demo_model("multi_step_dst");
+    fresh.to_device(dev).unwrap();
+    let mut opt = AdamW::new(1e-2, 0.9, 0.999, 1e-8, 0.0);
+    let state = restore_checkpoint(&fresh, &mut opt, &last).unwrap();
+    assert_eq!(
+        state.step, run.global_step,
+        "restored step counter does not match the saved one"
+    );
+    assert_all_params_on(&fresh, dev, "after multi-step restore");
+    assert!(
+        opt.device_state_len() > 0,
+        "optimizer state did not restore onto the device"
+    );
+    let restored = params_snapshot(&fresh);
+    for ((name, a), (_, b)) in trained.iter().zip(restored.iter()) {
+        assert_eq!(a, b, "parameter '{name}' changed across the checkpoint");
+    }
+
+    // A resumed optimizer step must stay on the device and move the weights.
+    let ids = ids_tensor(2, 8, 123);
+    let loss = ann::causal_lm_loss(&fresh.forward(&ids).unwrap(), &ids).unwrap();
+    loss.backward().unwrap();
+    let params: Vec<Var> = fresh
+        .named_parameters()
+        .into_iter()
+        .filter(|(_, v)| v.requires_grad())
+        .map(|(_, v)| v)
+        .collect();
+    let refs: Vec<&Var> = params.iter().collect();
+    opt.step(&refs).unwrap();
+    assert_all_params_on(&fresh, dev, "after resumed multi-step");
+    let after = params_snapshot(&fresh);
+    assert!(
+        after
+            .iter()
+            .zip(restored.iter())
+            .any(|((_, a), (_, b))| max_abs_diff(a, b) > 0.0),
+        "the resumed step changed no parameter"
+    );
 }
 
 // ---------------------------------------------------------------------------

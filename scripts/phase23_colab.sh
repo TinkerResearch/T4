@@ -4,10 +4,15 @@
 # Runs the whole Phase 23 acceptance on a real CUDA host:
 #   1. GPU + nvcc environment detection (and sm_75 verification);
 #   2. a build with `cuda-kernels` enabled;
-#   3. every existing CUDA suite (cuda_validation, gpu_smoke, phase3/6/7/8);
-#   4. the new Phase 23 device-training suite (strict: no silent skips);
+#   3. every existing CUDA suite (cuda_validation with `--ignored`, plus
+#      gpu_smoke, phase3/6/7/8);
+#   4. the Phase 23 device-training suite (strict: no silent skips);
 #   5. a real tiny transformer training run (full FT, LoRA, NF4 QLoRA) that
 #      writes a machine-readable JSON report.
+#
+# The summary reports exact passed/failed/ignored/skipped counts. Any
+# ignored or skipped test fails the run: on a validated T4 host with
+# `cuda-kernels` nothing may be skipped.
 #
 # Exit code: 0 only if every step passed. Usage:
 #
@@ -82,19 +87,54 @@ rustc --version
 # --- 2. build with the kernels ---------------------------------------------
 run "build (cuda-kernels)" cargo build --release -p t4-kernels --features "$FEATURE"
 
-# --- 3. existing CUDA suites ----------------------------------------------
-for suite in cuda_validation gpu_smoke gpu_phase3 gpu_phase6 gpu_phase7 gpu_phase8; do
-  run "$suite" cargo test --release -p t4-testsuite --features "$FEATURE" --test "$suite" -- --nocapture
-done
+# --- 3+4. GPU suites -------------------------------------------------------
+# `cuda_validation` is the one suite whose tests are `#[ignore]`d: without
+# `--ignored` the harness runs zero tests and reports "ok", which is exactly
+# the silent pass this script must not produce. Every other GPU suite
+# self-skips (and prints `SKIP`), which is counted below and fails the run:
+# on a validated T4 host with `cuda-kernels` nothing may skip.
+TOTAL_PASSED=0
+TOTAL_FAILED=0
+TOTAL_IGNORED=0
+TOTAL_SKIPPED=0
 
-# --- 4. Phase 23 device-training suite -------------------------------------
-step "gpu_phase23 (strict: T4_REQUIRE_GPU=1)"
-if T4_REQUIRE_GPU=1 cargo test --release -p t4-testsuite --features "$FEATURE" \
-     --test gpu_phase23 -- --nocapture --test-threads=1; then
-  record "gpu_phase23" "PASS"
-else
-  record "gpu_phase23" "FAIL"
-fi
+run_gpu_suite() { # run_gpu_suite <suite> <harness flags>
+  local suite="$1"
+  local flags="$2"
+  step "$suite"
+  local log
+  log="$(mktemp)"
+  local status="PASS"
+  # shellcheck disable=SC2086
+  if ! T4_REQUIRE_GPU=1 cargo test --release -p t4-testsuite --features "$FEATURE" \
+       --test "$suite" -- $flags >"$log" 2>&1; then
+    status="FAIL"
+  fi
+  cat "$log"
+  local p f i
+  read -r p f i < <(awk '/^test result:/ {p = $4; f = $6; i = $8} END {print p + 0, f + 0, i + 0}' "$log")
+  p="${p:-0}"; f="${f:-0}"; i="${i:-0}"
+  local skipped
+  skipped="$(grep -c 'SKIP' "$log" || true)"
+  TOTAL_PASSED=$((TOTAL_PASSED + p))
+  TOTAL_FAILED=$((TOTAL_FAILED + f))
+  TOTAL_IGNORED=$((TOTAL_IGNORED + i))
+  TOTAL_SKIPPED=$((TOTAL_SKIPPED + skipped))
+  local counts="passed=$p failed=$f ignored=$i skipped=$skipped"
+  if [ "$status" = "PASS" ] && [ "$f" -eq 0 ] && [ "$i" -eq 0 ] && [ "$skipped" -eq 0 ]; then
+    RESULTS+=("$suite: PASS ($counts)")
+  else
+    RESULTS+=("$suite: FAIL ($counts)")
+    FAILED=1
+  fi
+  rm -f "$log"
+}
+
+run_gpu_suite cuda_validation "--ignored --nocapture"
+for suite in gpu_smoke gpu_phase3 gpu_phase6 gpu_phase7 gpu_phase8; do
+  run_gpu_suite "$suite" "--nocapture"
+done
+run_gpu_suite gpu_phase23 "--nocapture --test-threads=1"
 
 # --- 5. real training report ----------------------------------------------
 step "phase23_gpu_report (full FT + LoRA + NF4 QLoRA + checkpoint)"
@@ -110,11 +150,15 @@ nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv
 
 step "Summary"
 for r in "${RESULTS[@]}"; do echo "  $r"; done
+echo
+echo "GPU test totals: passed=$TOTAL_PASSED failed=$TOTAL_FAILED ignored=$TOTAL_IGNORED skipped=$TOTAL_SKIPPED"
 if [ -f "$REPORT" ]; then
   echo
   echo "Machine-readable report: $REPORT"
 fi
-if [ "$FAILED" -ne 0 ]; then
+if [ "$FAILED" -ne 0 ] || [ "$TOTAL_PASSED" -eq 0 ] \
+   || [ "$TOTAL_FAILED" -ne 0 ] || [ "$TOTAL_SKIPPED" -ne 0 ] \
+   || [ "$TOTAL_IGNORED" -ne 0 ]; then
   echo
   echo "PHASE 23 VALIDATION: FAILED"
   exit 1

@@ -1,10 +1,14 @@
 # Phase 23 — end-to-end GPU training
 
-Status: **implemented, awaiting hardware validation.** The device-resident
-path compiles, the CPU suites pass, and the acceptance tests are written; the
-CUDA *execution* has not been run in this environment (no driver, no GPU, no
-`nvcc`). `scripts/phase23_colab.sh` / `notebooks/phase23_gpu_validation.ipynb`
-are the gate, and Phase 23 is not complete until they pass on a Tesla T4.
+Status: **implemented; the Phase 23.1 checkpoint serialization fix is in,
+awaiting re-validation on a Tesla T4.** The last real T4 run passed 13/14
+Phase 23 GPU tests; the single failure was checkpoint serialization
+(`InvalidArgument("safetensors: storage/dtype inconsistency (f64 slice
+unavailable)")`), fixed as described in section 5.1. The CPU suites,
+formatting and clippy pass here; the CUDA *execution* has not been re-run in
+this environment (no driver, no GPU, no `nvcc`). `scripts/phase23_colab.sh` /
+`notebooks/phase23_gpu_validation.ipynb` are the gate, and Phase 23 is not
+complete until they pass on a Tesla T4.
 
 This document is the Stage 1 deliverable (audit) plus the record of what was
 built on top of it: sections 1–2 describe the execution path as v1.0.3 shipped
@@ -205,6 +209,38 @@ scaling and the scheduler stay on the host, where they belong.
    fresh model, bit-identical weights, device optimizer state, resumed step.
 10. `gpu_matches_cpu_reference_for_forward_loss_grads_and_one_step` — forward,
     loss, every gradient and one AdamW step against the CPU reference.
+11. `gpu_division_preserves_device_and_mismatch_still_errors` — division keeps
+    device placement; mixed-device operands are a `DeviceMismatch`.
+12. `gpu_division_forward_and_backward_stay_on_device` — division gradients on
+    the device.
+13. `gpu_normalization_constants_and_backward_stay_on_device` — normalization
+    constants and their backward on the device.
+14. `gpu_narrow_backward_scatters_on_device` — `narrow` backward scatter-adds
+    on the device.
+15. `gpu_checkpoint_serializes_cuda_f32_tensor` — a CUDA-backed F32 tensor is
+    downloaded only at the save boundary: the file dtype stays `F32`, shape
+    and payload are bit-identical, a strided device view serializes its
+    logical order, and the tensor restores to CUDA with the same
+    values/shape/dtype. (Phase 23.1 regression test.)
+16. `gpu_checkpoint_dtype_coverage_and_explicit_unsupported_errors` — F64/I64
+    uploads are refused with an error that names the F32-only device engine
+    (never silently narrowed), while F64 and I64 tensors round-trip through
+    the writer with their own width, including i64 values above 2^53.
+    (Phase 23.1 regression test.)
+17. `gpu_checkpoint_after_multiple_optimizer_steps_round_trips` — a 6-step run
+    with `checkpoint_every_steps = 1` writes one checkpoint per step; the last
+    one restores step counter, bit-identical weights and device optimizer
+    state, and a resumed step stays on the device and moves the weights.
+    (Phase 23.1 regression test.)
+
+`crates/t4-export/src/safetensors.rs` also carries CPU-level regressions for
+the same bug: `device_tensor_is_downloaded_at_the_serialization_boundary`,
+`device_view_serializes_logical_order`, `strided_host_tensor_writes_logical_values`
+and `integer_and_float_payloads_keep_every_bit` (i64 beyond 2^53, F16/BF16 raw
+bit patterns including NaN payloads, I8 two's complement). The device cases use
+a `DeviceBuffer` that reports `Device::Cuda` and serves the bytes a real buffer
+would download; a checkpoint save runs no kernel, so this drives the exact
+production `to_cpu` -> `le_bytes_of` path on a CPU-only host.
 
 Tests skip with an explicit `GPU PHASE 23: SKIP — <reason>` line when no
 device/backend is present. `T4_REQUIRE_GPU=1` (set by the Colab script) turns
@@ -212,21 +248,83 @@ a skip into a failure, so a broken build cannot masquerade as a pass.
 
 ## 5. Validation status
 
-Run locally (this environment: no NVIDIA driver, no `nvcc`, no GPU):
+Run locally for Phase 23.1 (this environment: no NVIDIA driver, no `nvcc`, no
+GPU — `libcuda.so` is absent). The Tauri/WebKit system libraries were installed
+for this run, so the whole workspace builds and tests here:
 
 | Check | Result |
 |-------|--------|
-| `cargo fmt --all` | clean |
-| `cargo clippy --workspace --all-targets -- -D warnings` (all non-GUI crates; the Tauri crates need system `glib` which this sandbox lacks) | clean |
-| `cargo test` (library crates: tensor, cuda, kernels, autograd, optim, models, trainer, data, quant, export, distributed, rl, memory) | pass |
-| `cargo test -p t4-testsuite` (all integration + GPU suites) | pass; `gpu_phase23` = 10 skipped with reasons |
-| `gpu_phase23` with `T4_REQUIRE_GPU=1` | fails as designed (no GPU here) |
-| CUDA source type-check (`g++ -fsyntax-only` with the CUDA 12.9 headers and a host shim for `threadIdx`/atomics/launch syntax) | 5 new + 2 control files clean |
-| FFI ↔ kernel signature cross-check (arity) | 12/12 match |
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| `cargo test --workspace` | **556 passed, 0 failed, 10 ignored** (82 test binaries). The 10 ignored are `cuda_validation`'s `#[ignore]` GPU tests. The 556 include 24 GPU tests that printed `SKIP — no usable GPU ... (libcuda.so not found)` and returned: `gpu_smoke` 1, `gpu_phase3` 1, `gpu_phase6` 1, `gpu_phase7` 1, `gpu_phase8` 3, `gpu_phase23` 17. No GPU result is claimed for them. |
+| `cargo test -p t4-tensor` (Phase 23.1 regression) | 74 passed — includes `strided_views_rematerialize_without_narrowing` |
+| `cargo test -p t4-export` (Phase 23.1 regressions) | 22 passed, 0 failed — including the four new serialization tests |
+| `cargo run -p t4-examples --bin phase23_gpu_report` | exit 2, `status: "not_run"` — reports the missing driver instead of a fake pass |
 | `cargo build -p t4-kernels --features cuda-kernels` | **NOT RUN** — no `nvcc` in this environment |
-| CUDA runtime tests on hardware | **NOT RUN** |
+| CUDA runtime tests on hardware | **NOT RUN** — must be re-run on the T4 gate |
 
 Nothing in this document claims a GPU result that was not executed.
+
+### 5.1 Phase 23.1 — CUDA checkpoint serialization fix
+
+**Symptom.** The Phase 23 GPU suite as it then stood (14 tests) passed 13 on a
+Tesla T4; `gpu_checkpoint_round_trip_restores_device_state` and the checkpoint
+stage of `phase23_gpu_report` failed with
+
+```
+InvalidArgument("safetensors: storage/dtype inconsistency (f64 slice unavailable)")
+```
+
+**Root cause.** `save_checkpoint` writes `v.data()` for every parameter, so
+with a CUDA model each entry is a `Storage::Cuda` tensor. The safetensors
+encoder called `Tensor::to_contiguous()` — which correctly returns a *device*
+tensor — and then asked the storage for a host slice
+(`as_f32_slice`/`as_f64_slice`). `Storage::Cuda` has no host slice, so both
+branches fell into one shared error closure whose text named `f64`; the
+"inconsistency" was really "device storage, host-only accessor". Two further
+latent bugs were found while tracing it:
+
+* F16/BF16 and I64 went through `Storage::get_f64` and back, which silently
+  loses NaN payloads and every i64 value above 2^53 — the file claimed
+  `I64`/`F16` while carrying an f64 round trip.
+* The F32/F64 branches copied the *whole* backing slice rather than the
+  tensor's `offset..offset+numel` window, which would corrupt a contiguous
+  view over a larger storage.
+
+**Fix.**
+
+1. `safetensors::le_bytes_of` is the single host boundary: it calls
+   `Tensor::to_cpu()` (one download per tensor, cached by `CudaStorage`) and
+   then encodes the tensor's logical elements in its own dtype — F64/F32 from
+   typed host slices, F16/BF16 as raw `to_bits()`, integers through the new
+   exact `Tensor::to_i64s()`. Nothing is widened through f64.
+2. `Storage` gained typed host accessors (`as_f16_slice`, `as_bf16_slice`,
+   `as_i64_slice`, `as_i32_slice`, `as_i8_slice`, `as_u8_slice`).
+3. `Tensor::to_contiguous()` now materializes strided views per dtype
+   (`rematerialize`), so a strided I64 view no longer loses values above 2^53
+   and F16/BF16 views keep their raw bit patterns; `Tensor::to_i64s()` plus a
+   crate-visible `flat_offset` (moved out of `reduce.rs`) give exact integer
+   readout.
+4. The encoder reads exactly `offset..offset+numel`, so views and offset
+   tensors serialize their logical content.
+5. Model export (`export::to_safetensors`, GGUF, `Vlm::save_vision_checkpoint`)
+   moves tensors to the host *before* `to_dtype(DType::F32)`: `to_dtype`
+   correctly refuses to reinterpret device storage, and export is a host
+   boundary anyway.
+6. Restore is unchanged in shape: `restore_checkpoint` installs each tensor on
+   the parameter's device (`install_param` -> `to_device`), so a CUDA model
+   stays CUDA and the AdamW moments are re-uploaded as device state.
+
+**Audit of the other write paths.** Every safetensors and GGUF write goes
+through `le_bytes_of`, so trainer checkpoints (`model.safetensors` +
+`optimizer.safetensors`), LoRA/QLoRA adapter directories, distributed shards,
+the demo checkpoint and the Studio export all inherit the fix. Optimizer
+export already read device moments with `to_f64s()` (exact for the f32 moments
+it stores) and re-uploads them on import.
+
+**What stays GPU-resident.** Training, backward, clipping and AdamW never
+touch this path; the only host transfers are `loss.item_f64()` (unchanged) and
+the explicit checkpoint save/load boundary.
 
 ## 6. Colab handoff (mandatory gate)
 
@@ -234,9 +332,13 @@ Two equivalent entry points, both self-contained:
 
 * `scripts/phase23_colab.sh` — detects the GPU, verifies sm_75, checks
   `nvcc`, installs Rust 1.94 if needed, builds with `cuda-kernels`, runs
-  `cuda_validation`, `gpu_smoke`, `gpu_phase3/6/7/8`, then the strict
-  Phase 23 suite, then the training report; prints a per-suite summary and
-  exits nonzero on any failure.
+  `cuda_validation` **with `--ignored`** (its tests are `#[ignore]`d; without
+  the flag the harness runs zero tests and still reports `ok`), then
+  `gpu_smoke`, `gpu_phase3/6/7/8` and the strict Phase 23 suite with
+  `T4_REQUIRE_GPU=1`, then the training report. The summary prints exact
+  `passed/failed/ignored/skipped` totals per suite and overall, and the run
+  fails if anything is ignored or skipped — on a validated T4 host nothing may
+  skip.
 * `notebooks/phase23_gpu_validation.ipynb` — the same steps as cells, with
   `subprocess.run(..., check=True)` so a failure marks the cell failed, a
   JSON summary cell that asserts `status == "pass"`, and an artifacts cell
@@ -246,8 +348,17 @@ Two equivalent entry points, both self-contained:
 # on a Colab T4 runtime (or any sm_75 host with CUDA 12 + nvcc)
 git clone https://github.com/TinkerResearch/T4 && cd T4
 ./scripts/phase23_colab.sh
-# or: cargo run --release -p t4-examples --features t4-kernels/cuda-kernels \
-#       --bin phase23_gpu_report -- --out phase23_gpu_report.json
+
+# the two gates on their own, for a focused re-run:
+T4_REQUIRE_GPU=1 cargo test --release -p t4-testsuite \
+  --features t4-kernels/cuda-kernels --test gpu_phase23 \
+  -- --nocapture --test-threads=1
+cargo run --release -p t4-examples --features t4-kernels/cuda-kernels \
+  --bin phase23_gpu_report -- --out phase23_gpu_report.json
+
+# the kernel suite (its tests are #[ignore]d — the flag is mandatory):
+cargo test --release -p t4-testsuite --features t4-kernels/cuda-kernels \
+  --test cuda_validation -- --ignored --nocapture
 ```
 
 The report contains, per run: `params_on_device/params_total`, steps,
@@ -288,7 +399,8 @@ Phase 23 is **not** complete until that report is green on the T4.
 
 ## 8. Remaining work
 
-1. Run the Colab gate and record the numbers.
+1. Re-run the Colab gate after the Phase 23.1 checkpoint fix and record the
+   numbers (the last hardware run was 13/14 before it).
 2. Remove the per-launch synchronization (one stream, async launches, sync at
    the step boundary) once correctness is proven.
 3. F16 device tensors (halves both memory and bandwidth on a T4) with an f32

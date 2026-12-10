@@ -171,10 +171,60 @@ impl Storage {
         }
     }
 
-    /// Direct f64 slice access when the storage is F64.
+    /// Direct f64 slice access when the storage is F64 (host only).
     pub fn as_f64_slice(&self) -> Option<&[f64]> {
         match self {
             Storage::F64(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Direct F16 slice access when the storage is F16 (host only). The
+    /// raw bits are what a serializer must emit — going through `f64`
+    /// would lose NaN payloads.
+    pub fn as_f16_slice(&self) -> Option<&[F16]> {
+        match self {
+            Storage::F16(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Direct BF16 slice access when the storage is Bf16 (host only).
+    pub fn as_bf16_slice(&self) -> Option<&[Bf16]> {
+        match self {
+            Storage::Bf16(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Direct i64 slice access when the storage is I64 (host only).
+    pub fn as_i64_slice(&self) -> Option<&[i64]> {
+        match self {
+            Storage::I64(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Direct i32 slice access when the storage is I32 (host only).
+    pub fn as_i32_slice(&self) -> Option<&[i32]> {
+        match self {
+            Storage::I32(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Direct i8 slice access when the storage is I8 (host only).
+    pub fn as_i8_slice(&self) -> Option<&[i8]> {
+        match self {
+            Storage::I8(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Direct u8 slice access when the storage is U8 (host only).
+    pub fn as_u8_slice(&self) -> Option<&[u8]> {
+        match self {
+            Storage::U8(v) => Some(v),
             _ => None,
         }
     }
