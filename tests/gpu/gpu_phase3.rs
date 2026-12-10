@@ -13,6 +13,7 @@ use t4_cuda::{CudaBuffer, CudaContext};
 use t4_kernels::{matmul_f32, rmsnorm_f32, rope_f32, softmax_f32, swiglu_f32};
 use t4_tensor::nn as tnn;
 use t4_tensor::Tensor;
+use t4_testsuite::gpu::assert_flat_matches;
 
 #[test]
 fn gpu_phase3_kernels_match_cpu_reference() {
@@ -46,10 +47,7 @@ fn gpu_phase3_kernels_match_cpu_reference() {
         match rmsnorm_f32(&dx, &dw, &out, rows, dim, 1e-6) {
             Ok(()) => {
                 let got = out.to_host_tensor_f32(rows * dim).unwrap();
-                assert!(
-                    got.allclose(&reference, 1e-4, 1e-5).unwrap(),
-                    "rmsnorm_f32 mismatch vs CPU reference"
-                );
+                assert_flat_matches(&got, &reference, 1e-4, 1e-5, "rmsnorm_f32");
                 println!("GPU PHASE 3: rmsnorm_f32 PASS");
             }
             Err(e) => {
@@ -77,10 +75,7 @@ fn gpu_phase3_kernels_match_cpu_reference() {
         match rope_f32(&dx, &out, b, h, s, d, 10000.0) {
             Ok(()) => {
                 let got = out.to_host_tensor_f32(b * h * s * d).unwrap();
-                assert!(
-                    got.allclose(&reference, 1e-4, 1e-5).unwrap(),
-                    "rope_f32 mismatch vs CPU reference"
-                );
+                assert_flat_matches(&got, &reference, 1e-4, 1e-5, "rope_f32");
                 println!("GPU PHASE 3: rope_f32 PASS");
             }
             Err(e) => {
@@ -114,10 +109,7 @@ fn gpu_phase3_kernels_match_cpu_reference() {
         match softmax_f32(&dx, &out, rows, dim) {
             Ok(()) => {
                 let got = out.to_host_tensor_f32(rows * dim).unwrap();
-                assert!(
-                    got.allclose(&reference, 1e-5, 1e-6).unwrap(),
-                    "softmax_f32 mismatch vs CPU reference"
-                );
+                assert_flat_matches(&got, &reference, 1e-5, 1e-6, "softmax_f32");
                 println!("GPU PHASE 3: softmax_f32 PASS");
             }
             Err(e) => {
@@ -142,10 +134,7 @@ fn gpu_phase3_kernels_match_cpu_reference() {
         match swiglu_f32(&dg, &du, &out, n) {
             Ok(()) => {
                 let got = out.to_host_tensor_f32(n).unwrap();
-                assert!(
-                    got.allclose(&reference, 1e-5, 1e-6).unwrap(),
-                    "swiglu_f32 mismatch vs CPU reference"
-                );
+                assert_flat_matches(&got, &reference, 1e-5, 1e-6, "swiglu_f32");
                 println!("GPU PHASE 3: swiglu_f32 PASS");
             }
             Err(e) => {
@@ -170,10 +159,7 @@ fn gpu_phase3_kernels_match_cpu_reference() {
         match matmul_f32(&da, &db, &out, m, k, n) {
             Ok(()) => {
                 let got = out.to_host_tensor_f32(m * n).unwrap();
-                assert!(
-                    got.allclose(&reference, 1e-4, 1e-4).unwrap(),
-                    "matmul_f32 mismatch vs CPU reference"
-                );
+                assert_flat_matches(&got, &reference, 1e-4, 1e-4, "matmul_f32");
                 println!("GPU PHASE 3: matmul_f32 PASS");
             }
             Err(e) => {

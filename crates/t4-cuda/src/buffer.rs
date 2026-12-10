@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use t4_core::{DType, Error, Result, Shape};
-use t4_tensor::Tensor;
+use t4_tensor::{Storage, Tensor};
 
 use crate::context::CudaContext;
 use crate::driver::{check, driver, CUdeviceptr};
@@ -53,6 +53,22 @@ fn record_alloc(bytes: usize) {
 fn record_free(bytes: usize) {
     ALLOCATED.fetch_sub(bytes as u64, Ordering::Relaxed);
     LIVE.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Raw bytes of an 8-bit integer tensor (`I8`/`U8`), bit patterns preserved
+/// (`-1i8` becomes `0xFF`), `None` for any other dtype.
+///
+/// This is the host side of the packed-quantization upload path: NF4 nibble
+/// payloads (`U8`) and their double-quantized INT8 scale codes (`I8`) are
+/// byte streams, so they must not be widened through f32/f64 first.
+fn byte_tensor_bytes(t: &Tensor) -> Result<Option<Vec<u8>>> {
+    let c = t.to_contiguous()?;
+    let (off, n) = (c.offset(), t.numel());
+    Ok(match c.storage() {
+        Storage::U8(v) => Some(v[off..off + n].to_vec()),
+        Storage::I8(v) => Some(v[off..off + n].iter().map(|&b| b as u8).collect()),
+        _ => None,
+    })
 }
 
 /// A raw byte-range allocation on a GPU.
@@ -184,34 +200,46 @@ impl CudaBuffer {
         Ok(buf)
     }
 
-    /// Upload an f32 tensor's data (must be contiguous, f32 dtype).
+    /// Upload a tensor's data (f32 elements, or the raw bytes of an 8-bit
+    /// integer tensor).
+    ///
+    /// The `I8`/`U8` path copies the packed representation verbatim — INT8
+    /// scale codes and U8 nibble payloads reach the kernel as the exact
+    /// bytes the quantization metadata describes, with no numeric
+    /// widening/casting round-trip.
     pub fn from_tensor(ctx: &CudaContext, t: &Tensor) -> Result<CudaBuffer> {
-        if t.dtype() != DType::F32 {
-            return Err(Error::UnsupportedDtype {
-                dtype: t.dtype(),
-                context: "CudaBuffer::from_tensor currently accepts f32 tensors only; \
-                          convert with to_dtype(DType::F32) first"
+        match t.dtype() {
+            DType::I8 | DType::U8 => {
+                let bytes = byte_tensor_bytes(t)?.expect("8-bit dtype has byte storage");
+                CudaBuffer::from_bytes(ctx, &bytes)
+            }
+            DType::F32 => {
+                let c = t.to_contiguous()?;
+                let buf = CudaBuffer::alloc(ctx, t.numel() * 4)?;
+                // Safe read of the contiguous storage range.
+                let (slice, off) = {
+                    let s = c
+                        .storage()
+                        .as_f32_slice()
+                        .expect("f32 storage checked above");
+                    (s, c.offset())
+                };
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        slice[off..off + t.numel()].as_ptr() as *const u8,
+                        t.numel() * 4,
+                    )
+                };
+                buf.copy_from_host(bytes)?;
+                Ok(buf)
+            }
+            dtype => Err(Error::UnsupportedDtype {
+                dtype,
+                context: "CudaBuffer::from_tensor accepts f32 tensors and the raw bytes of \
+                          I8/U8 tensors; convert other dtypes with to_dtype(DType::F32) first"
                     .into(),
-            });
+            }),
         }
-        let c = t.to_contiguous()?;
-        let buf = CudaBuffer::alloc(ctx, t.numel() * 4)?;
-        // Safe read of the contiguous storage range.
-        let (slice, off) = {
-            let s = c
-                .storage()
-                .as_f32_slice()
-                .expect("f32 storage checked above");
-            (s, c.offset())
-        };
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                slice[off..off + t.numel()].as_ptr() as *const u8,
-                t.numel() * 4,
-            )
-        };
-        buf.copy_from_host(bytes)?;
-        Ok(buf)
     }
 
     /// Download into a 1-D f32 tensor.
@@ -361,5 +389,61 @@ mod tests {
         if let Ok(ctx) = CudaContext::new(0) {
             assert!(CudaBuffer::alloc(&ctx, 0).is_err());
         }
+    }
+
+    #[test]
+    fn byte_tensor_bytes_preserves_bit_patterns() {
+        let i8s = Tensor::from_storage(
+            Storage::I8(vec![-128, -3, -1, 0, 1, 7, 127]),
+            Shape::new(vec![7]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            byte_tensor_bytes(&i8s).unwrap().unwrap(),
+            vec![128u8, 253, 255, 0, 1, 7, 127]
+        );
+
+        let u8s = Tensor::from_storage(
+            Storage::U8(vec![0, 15, 128, 240, 255]),
+            Shape::new(vec![5]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            byte_tensor_bytes(&u8s).unwrap().unwrap(),
+            vec![0u8, 15, 128, 240, 255]
+        );
+
+        // Offset views keep the element range, not the whole storage.
+        let view = u8s.slice(0, 1, 4).unwrap();
+        assert_eq!(
+            byte_tensor_bytes(&view).unwrap().unwrap(),
+            vec![15u8, 128, 240]
+        );
+
+        let f32s = Tensor::zeros(Shape::new(vec![2]).unwrap(), DType::F32).unwrap();
+        assert!(byte_tensor_bytes(&f32s).unwrap().is_none());
+    }
+
+    #[test]
+    fn integer_tensor_upload_roundtrips_raw_bytes_when_gpu_present() {
+        let Ok(ctx) = CudaContext::new(0) else {
+            return; // documented graceful skip on non-GPU machines
+        };
+        let codes = Tensor::from_storage(
+            Storage::I8(vec![-128, -3, -1, 0, 1, 7, 127]),
+            Shape::new(vec![7]).unwrap(),
+        )
+        .unwrap();
+        let buf = CudaBuffer::from_tensor(&ctx, &codes).expect("I8 upload");
+        assert_eq!(buf.len_bytes(), 7);
+        let mut back = vec![0u8; 7];
+        buf.copy_to_host(&mut back).unwrap();
+        assert_eq!(back, vec![128u8, 253, 255, 0, 1, 7, 127]);
+
+        let f64s = Tensor::zeros(Shape::new(vec![2]).unwrap(), DType::F64).unwrap();
+        assert!(matches!(
+            CudaBuffer::from_tensor(&ctx, &f64s),
+            Err(Error::UnsupportedDtype { .. })
+        ));
     }
 }

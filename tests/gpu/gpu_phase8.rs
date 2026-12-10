@@ -14,6 +14,7 @@ use t4_cuda::{CudaBuffer, CudaContext};
 use t4_kernels::{adamw_f32, dequant_nf4_dq_f32, flash_attn_f32};
 use t4_quant::{dequantize_4bit_dq, quantize_4bit_dq, FourBitScheme};
 use t4_tensor::{nn as tnn, Tensor};
+use t4_testsuite::gpu::assert_flat_matches;
 
 fn ctx_or_skip() -> Option<CudaContext> {
     match CudaContext::new(0) {
@@ -54,15 +55,17 @@ fn gpu_phase8_flash_attention_matches_cpu_reference() {
 
     for causal in [true, false] {
         let reference = tnn::flash_attention(&q, &k, &v, causal).unwrap();
-        let want = reference.reshape(vec![b * hq * s * dh]).unwrap();
         match flash_attn_f32(&d_q, &d_k, &d_v, &out, b, hq, hkv, s, dh, causal) {
             Ok(()) => {
                 let got = out.to_host_tensor_f32(b * hq * s * dh).unwrap();
                 // f32 kernel arithmetic (f32 running stats) vs the
                 // f64-widened CPU reference: agreement to f32 rounding.
-                assert!(
-                    got.allclose(&want, 1e-4, 1e-5).unwrap(),
-                    "flash_attn_f32 mismatch vs CPU reference (causal = {causal})"
+                assert_flat_matches(
+                    &got,
+                    &reference,
+                    1e-4,
+                    1e-5,
+                    &format!("flash_attn_f32 (causal = {causal})"),
                 );
             }
             Err(e) => {
@@ -135,15 +138,11 @@ fn gpu_phase8_dequant_nf4_dq_matches_cpu_reference() {
     let w = Tensor::rand(Shape::new(vec![rows, cols]).unwrap(), DType::F32, 621).unwrap();
     let qd = quantize_4bit_dq(&w, FourBitScheme::Nf4, group_size).unwrap();
     let reference = dequantize_4bit_dq(&qd).unwrap();
-    let want = reference.reshape(vec![rows * cols]).unwrap();
 
-    // Upload the packed payload (U8) + the INT8 scale codes + sos.
-    let payload_bytes: Vec<u8> = match qd.base.payload.storage() {
-        t4_tensor::Storage::U8(v) => v.clone(),
-        _ => unreachable!("payload is U8 by construction"),
-    };
-    let d_payload = CudaBuffer::alloc(&ctx, payload_bytes.len()).unwrap();
-    d_payload.copy_from_host(&payload_bytes).unwrap();
+    // Upload the packed payload (U8 bytes) and the INT8 scale codes as raw
+    // bytes — the kernel decodes `sos * code` itself, so the packed
+    // representation must reach the device unmodified.
+    let d_payload = CudaBuffer::from_tensor(&ctx, &qd.base.payload).unwrap();
     let d_codes = CudaBuffer::from_tensor(&ctx, &qd.dq.codes).unwrap();
     let out = CudaBuffer::alloc(&ctx, rows * cols * 4).unwrap();
 
@@ -158,10 +157,7 @@ fn gpu_phase8_dequant_nf4_dq_matches_cpu_reference() {
     ) {
         Ok(()) => {
             let got = out.to_host_tensor_f32(rows * cols).unwrap();
-            assert!(
-                got.allclose(&want, 1e-5, 1e-6).unwrap(),
-                "dequant_nf4_dq_f32 mismatch vs CPU reference"
-            );
+            assert_flat_matches(&got, &reference, 1e-5, 1e-6, "dequant_nf4_dq_f32");
             println!("GPU PHASE 8: dequant_nf4_dq_f32 PASS");
         }
         Err(e) => {
