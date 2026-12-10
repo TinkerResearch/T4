@@ -45,6 +45,12 @@ pub(crate) struct VarInner {
 /// Clone is cheap (shared node). Ops in [`crate::ops`] build new `Var`s that
 /// record their parents, so any expression over `Var`s is differentiable
 /// through [`Var::backward`].
+/// A ones tensor on `t`'s own device (the gradient seed and every backward
+/// closure must never fall back to a host tensor).
+pub(crate) fn ones_like(t: &Tensor) -> Result<Tensor> {
+    Tensor::ones_on(t.device(), t.shape().clone(), t.dtype())
+}
+
 pub struct Var {
     pub(crate) inner: Rc<VarInner>,
 }
@@ -214,7 +220,7 @@ impl Var {
         }
         // Seed the loss gradient with ones (allows non-scalar "loss" seeds,
         // e.g. vector-Jacobian products, not just scalar losses).
-        let seed = Tensor::ones(self.data().shape().clone(), self.data().dtype())?;
+        let seed = ones_like(&self.data())?;
         self.backward_seeded(seed)
     }
 

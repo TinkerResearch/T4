@@ -189,7 +189,7 @@ pub fn rms_norm(x: &Var, weight: &Var, eps: f64) -> Result<Var> {
                 // r (and r^3) from the saved input.
                 let ms = xd.mul(&xd)?.mean_axis(last, true)?;
                 let denom = ms.add_scalar(eps)?.sqrt()?;
-                let ones = Tensor::ones(denom.shape().clone(), g.dtype())?;
+                let ones = crate::var::ones_like(&denom)?;
                 let inv = ones.div(&denom)?; // [..., 1]
                 let inv3 = inv.mul(&inv)?.mul(&inv)?;
                 // dx = r * g~ - x * r^3 * sum_last(g~ * x) / D
@@ -243,7 +243,7 @@ pub fn layer_norm(x: &Var, weight: &Var, bias: &Var, eps: f64) -> Result<Var> {
                 let xhat = xd.sub(&mu)?;
                 let var = xhat.mul(&xhat)?.mean_axis(last, true)?;
                 let denom = var.add_scalar(eps)?.sqrt()?;
-                let ones = Tensor::ones(denom.shape().clone(), g.dtype())?;
+                let ones = crate::var::ones_like(&denom)?;
                 let r = ones.div(&denom)?; // [..., 1]
                 let r3 = r.mul(&r)?.mul(&r)?;
                 // u = g * w; row-wise (keepdim) sums.
@@ -378,7 +378,11 @@ pub fn attention_with_mask(
     let mut scores = batched_matmul(&q2, &kt)?;
     scores = mul_scalar(&scores, 1.0 / (dh as f64).sqrt())?;
     if causal {
-        let mask = Var::from_tensor(tnn::causal_additive_mask(s, s, q.dtype())?, false);
+        let mask = tnn::causal_additive_mask(s, s, q.dtype())?;
+        // Constant mask: upload it to the scores' device when the graph is
+        // device-resident (the one legitimate implicit transfer).
+        let mask = mask.to_device(scores.data().device())?;
+        let mask = Var::from_tensor(mask, false);
         scores = add(&scores, &mask)?;
     }
     if let Some(mask) = mask {
@@ -388,6 +392,7 @@ pub fn attention_with_mask(
         } else {
             expanded.to_dtype(q.dtype())?
         };
+        let expanded = expanded.to_device(scores.data().device())?;
         let m = Var::from_tensor(expanded, false);
         scores = add(&scores, &m)?;
     }
@@ -495,6 +500,15 @@ pub fn rope_with_positions(x: &Var, theta: f64, positions: Option<&Tensor>) -> R
         theta: f64,
         sign: i64,
     ) -> Result<Tensor> {
+        if data.is_cuda() {
+            let dims = data.dims().to_vec();
+            let (heads, dim) = (dims[1], dims[3]);
+            let positions: Vec<i64> = pos_i64.iter().map(|v| sign * v).collect();
+            let src = data.to_contiguous()?;
+            let backend = t4_tensor::device_backend()?;
+            let buf = backend.rope(&src.device_view()?, b, heads, s, dim, theta, &positions)?;
+            return Tensor::from_cuda(buf, data.shape().clone());
+        }
         let mut rows: Vec<Tensor> = Vec::with_capacity(b);
         for bi in 0..b {
             let slice = data.slice(0, bi, bi + 1)?;
@@ -619,7 +633,7 @@ pub fn rmsnorm_residual(x: &Var, weight: &Var, eps: f64) -> Result<Var> {
                 // r (and r^3) from the saved input.
                 let ms = xd.mul(&xd)?.mean_axis(last, true)?;
                 let denom = ms.add_scalar(eps)?.sqrt()?;
-                let ones = Tensor::ones(denom.shape().clone(), g.dtype())?;
+                let ones = crate::var::ones_like(&denom)?;
                 let inv = ones.div(&denom)?; // [..., 1]
                 let inv3 = inv.mul(&inv)?.mul(&inv)?;
                 // dx = g + (r*g~  -  x * r^3 * sum_last(g~*x)/D)
@@ -752,6 +766,32 @@ pub fn embedding(ids: &Tensor, weight: &Var) -> Result<Var> {
             )));
         }
     }
+    if weight.data().is_cuda() {
+        let ids_i64: Vec<i64> = idv.iter().map(|&v| v as i64).collect();
+        let wd = weight.data().to_contiguous()?;
+        let backend = t4_tensor::device_backend()?;
+        let buf = backend.gather_rows(&wd.device_view()?, &ids_i64, dim)?;
+        let mut out_dims = ids.dims().to_vec();
+        out_dims.push(dim);
+        let data = Tensor::from_cuda(buf, Shape::new(out_dims)?)?;
+        if !weight.requires_grad() {
+            return Ok(Var::from_tensor(data, false));
+        }
+        let hist = History {
+            parents: vec![weight.clone()],
+            backward: Box::new(move |g| {
+                let gc = g.to_contiguous()?;
+                let backend = t4_tensor::device_backend()?;
+                let buf = backend.scatter_add_rows(&gc.device_view()?, &ids_i64, vocab, dim)?;
+                Ok(vec![Some(Tensor::from_cuda(
+                    buf,
+                    Shape::new(vec![vocab, dim])?,
+                )?)])
+            }),
+        };
+        return Ok(make_var(data, Some(hist)));
+    }
+
     let mut out = vec![0.0f64; ids.numel() * dim];
     for (p, &i) in idv.iter().enumerate() {
         let row = i as usize;
@@ -788,6 +828,96 @@ pub fn embedding(ids: &Tensor, weight: &Var) -> Result<Var> {
 // ---------------------------------------------------------------------------
 // Losses (Phase 5: the training engine's objective)
 // ---------------------------------------------------------------------------
+
+/// Device (CUDA) cross-entropy: the fused kernel computes the per-row
+/// loss, the mean stays on the device, and the backward is the fused
+/// `softmax - onehot` kernel scaled by the incoming seed.
+///
+/// `ignore` is the masked variant's label to skip (the mean is over kept
+/// rows only, exactly like the CPU reference).
+fn cross_entropy_device(
+    logits: &Var,
+    targets: &Tensor,
+    ignore: Option<i64>,
+    ldim: &[usize],
+    rows: usize,
+    vocab: usize,
+) -> Result<Var> {
+    let tvals = targets.to_contiguous()?.to_f64s();
+    let tids: Vec<i64> = tvals
+        .iter()
+        .map(|&t| {
+            let ti = t as i64;
+            if Some(ti) != ignore && (ti < 0 || ti >= vocab as i64) {
+                return Err(Error::InvalidArgument(format!(
+                    "cross_entropy: target {ti} out of range for vocab {vocab}"
+                )));
+            }
+            Ok(ti)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if tids.len() != rows {
+        return Err(Error::ShapeMismatch {
+            expected: vec![rows],
+            actual: vec![tids.len()],
+            context: "cross_entropy: one target per row".into(),
+        });
+    }
+
+    let backend = t4_tensor::device_backend()?;
+    let logits_c = logits.data().to_contiguous()?;
+    let (loss_rows, kept) =
+        backend.cross_entropy(&logits_c.device_view()?, &tids, rows, vocab, ignore)?;
+    if kept == 0 {
+        return Err(Error::InvalidArgument(
+            "cross_entropy: every target is the ignore index — the batch has no training \
+             positions (check the label masking)"
+                .into(),
+        ));
+    }
+    let loss_rows = Tensor::from_cuda(loss_rows, Shape::new(vec![rows])?)?;
+    let mean = loss_rows
+        .sum_all()?
+        .div_scalar(kept as f64)?
+        .reshape(vec![1])?;
+
+    if !logits.requires_grad() {
+        return Ok(Var::from_tensor(mean, false));
+    }
+    let logits_var = logits.clone();
+    let ldim_owned = ldim.to_vec();
+    let hist = History {
+        parents: vec![logits_var.clone()],
+        backward: Box::new(move |g| {
+            let seed = if g.numel() == 1 {
+                g.item_f64()?
+            } else {
+                return Err(Error::InvalidArgument(format!(
+                    "cross_entropy backward: expected a scalar seed, got shape {:?}",
+                    g.dims()
+                )));
+            };
+            let backend = t4_tensor::device_backend()?;
+            let src = logits_var.data().to_contiguous()?;
+            let buf = backend.cross_entropy_backward(
+                &src.device_view()?,
+                &tids,
+                rows,
+                vocab,
+                ignore,
+                seed / kept as f64,
+            )?;
+            let d = Tensor::from_cuda(buf, Shape::new(vec![rows, vocab])?)?;
+            let d = if ldim_owned.len() == 2 {
+                d
+            } else {
+                d.reshape(ldim_owned.clone())?
+            };
+            Ok(vec![Some(d)])
+        }),
+    };
+    Ok(Var::from_parts(mean, true, Some(hist)))
+}
 
 /// Mean cross-entropy over the last (class) dimension: `logits` `[..., V]`
 /// (any float dtype) against integer `targets` of the leading shape →
@@ -839,6 +969,10 @@ pub fn cross_entropy_last(logits: &Var, targets: &Tensor) -> Result<Var> {
         return Err(Error::InvalidArgument(
             "cross_entropy_last: empty logits".into(),
         ));
+    }
+
+    if logits.data().is_cuda() {
+        return cross_entropy_device(logits, targets, None, &ldim, rows, vocab);
     }
 
     let lvals = logits.data().to_contiguous()?.to_f64s();
@@ -1006,6 +1140,10 @@ pub fn cross_entropy_last_masked(logits: &Var, targets: &Tensor, ignore_index: i
             "cross_entropy_last_masked: empty logits".into(),
         ));
     }
+    if logits.data().is_cuda() {
+        return cross_entropy_device(logits, targets, Some(ignore_index), &ldim, rows, vocab);
+    }
+
     let lvals = logits.data().to_contiguous()?.to_f64s();
     let tvals = targets.to_contiguous()?.to_f64s();
     let mut kept = 0usize;

@@ -44,6 +44,44 @@ pub fn unbroadcast(g: &Tensor, shape: &[usize]) -> Result<Tensor> {
 /// Clip gradients to a global (across the given vars) L2 norm. Returns the
 /// pre-clip norm. No-op if the norm is within `max_norm`.
 pub fn clip_grad_norm(vars: &[&Var], max_norm: f64) -> Result<f64> {
+    // Device gradients: accumulate the sum of squares with kernels, read
+    // back only the scalar norm, and rescale with a device multiply.
+    if vars
+        .iter()
+        .any(|v| v.grad().map(|g| g.is_cuda()).unwrap_or(false))
+    {
+        let mut acc: Option<Tensor> = None;
+        for v in vars {
+            if let Some(g) = v.grad() {
+                if !g.is_cuda() {
+                    return Err(Error::InvalidArgument(
+                        "clip_grad_norm: mixed CPU and CUDA gradients — move the whole model \
+                         to one device"
+                            .into(),
+                    ));
+                }
+                let sq = g.mul(&g)?.sum_all()?;
+                acc = Some(match acc {
+                    Some(a) => a.add(&sq)?,
+                    None => sq,
+                });
+            }
+        }
+        let norm = match acc {
+            Some(a) => a.item_f64()?.sqrt(),
+            None => 0.0,
+        };
+        if norm > max_norm && norm > 0.0 && norm.is_finite() {
+            let scale = max_norm / norm;
+            for v in vars {
+                if let Some(g) = v.grad() {
+                    v.set_grad(g.mul_scalar(scale)?)?;
+                }
+            }
+        }
+        return Ok(norm);
+    }
+
     let mut total_sq = 0.0f64;
     for v in vars {
         if let Some(g) = v.grad() {

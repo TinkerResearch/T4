@@ -35,6 +35,7 @@ documentation lives in `docs/src/`.
 | 20. CELL-3 integration | ⚠️ BLOCKED | workflow and synthetic smoke test implemented; actual CELL-3 model/tokenizer files were not provided, so the real run is not claimed. |
 | 21. Benchmarks/compatibility | ⚠️ PARTIAL | CPU benchmarks and compatibility matrix updated; CUDA-vs-CPU and VRAM numbers require hardware. |
 | 22. v1.0.3 desktop UI/UX | ✅ | T4 design system, grouped shell, dense tables and inspectors, training instrument, device monitor, log workspace and persistent settings. Frontend built with Trunk and exercised under Xvfb; no GPU. |
+| 23. End-to-end GPU training | ⚠️ AWAITING HARDWARE | Device-resident tensors, GPU op backend, fused cross-entropy forward/backward, device AdamW, device LoRA/QLoRA, checkpoint restore and 10 acceptance tests are implemented and compile; CPU suites all pass. **No CUDA device or nvcc in this environment**, so the GPU path has not been executed: run `scripts/phase23_colab.sh` (or `notebooks/phase23_gpu_validation.ipynb`) on a Tesla T4 before calling it done. See `docs/phase23-gpu-training.md`. |
 
 ## What v1.0.3 adds
 
@@ -71,10 +72,12 @@ documentation lives in `docs/src/`.
 
 ## Known gaps
 
-- **No GPU execution.** No NVIDIA driver, GPU or CUDA toolkit was present.
-  CUDA kernels were not run, no VRAM/throughput number is claimed, and the
-  compatibility matrix's GPU rows remain "not yet". The GPU suite is
-  hardware-gated and ignored by default.
+- **No GPU execution in this environment.** No NVIDIA driver, GPU or CUDA
+  toolkit was present, so no VRAM/throughput number is claimed and the
+  compatibility matrix's GPU rows remain "not yet". Phase 23 implemented the
+  device-resident training path and its acceptance tests; they are
+  hardware-gated (`T4_REQUIRE_GPU=1` turns a skip into a failure) and must be
+  run on a Tesla T4 via `scripts/phase23_colab.sh`.
 - CELL-3's real weights/tokenizer were not supplied; the integration is a
   harness plus a synthetic smoke test.
 - Hugging Face downloads are out of scope by the zero-dependency doctrine:

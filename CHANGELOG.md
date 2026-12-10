@@ -1,3 +1,40 @@
+## Unreleased — Phase 23 (end-to-end GPU training)
+
+Device-resident training: tensors can now live on CUDA, and the model,
+loss, optimizer and trainer follow them. CPU behaviour is unchanged and
+remains the reference implementation. **CUDA execution is not yet
+validated on hardware in this environment** — `scripts/phase23_colab.sh`
+and `notebooks/phase23_gpu_validation.ipynb` are the gate.
+
+### Added
+
+- `t4-tensor::device`: `DeviceBackend` trait (binary/unary/copy/reduce/
+  matmul/softmax/rope/tile/gather/scatter/cross-entropy/dropout/adamw),
+  `DeviceBuffer`, `DeviceView`, `CudaStorage`; `Storage::Cuda`; device-aware
+  `Tensor` constructors, `to_device`, `device()`, `DeviceMismatch` errors.
+- `t4-kernels`: CUDA backend (`gpu::GpuBackend`, `install_gpu_backend`) and
+  nine new kernels — strided elementwise (broadcast binary + unary + copy),
+  deterministic dropout mask, axis/global reductions, row gather/scatter
+  (embedding), tiled-axis expansion (GQA), arbitrary/negative-position RoPE,
+  and fused cross-entropy forward + backward.
+- `t4-autograd`: device paths for `cross_entropy_last{,_masked}`, `dropout`
+  and `clip_grad_norm`.
+- `t4-optim`: fused device AdamW with device-resident moments; `AdamW8Bit`
+  reports a clear `NotImplemented` on CUDA.
+- `t4-models`: `CausalLM::to_device` / `CausalLM::device`; device embedding
+  and arbitrary-position RoPE; attention masks uploaded explicitly.
+- `t4-trainer`: checkpoint restore keeps parameters on their device.
+- `tests/gpu/gpu_phase23.rs` (10 tests), `examples/src/bin/phase23_gpu_report.rs`,
+  `scripts/phase23_colab.sh`, `notebooks/phase23_gpu_validation.ipynb`,
+  `docs/phase23-gpu-training.md`.
+
+### Changed
+
+- `t4-cuda`: `CudaContext`/`CudaBuffer` are `Send + Sync` (contexts re-bound
+  per operation); buffers are views over refcounted allocations
+  (`CudaBuffer::sub`, `copy_from_device`), and the driver table gained
+  `cuMemcpyDtoD`.
+
 ## 1.0.3 (2026-12-09)
 
 The T4 Studio UI/UX release. The engine, Python API and CLI are preserved;

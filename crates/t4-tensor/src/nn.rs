@@ -23,6 +23,7 @@
 
 use t4_core::{DType, Error, Result, Shape};
 
+use crate::device::{device_backend, UnaryOp};
 use crate::tensor::Tensor;
 
 /// Large negative sentinel used to mask positions before a softmax (a
@@ -53,6 +54,12 @@ impl Tensor {
                 dtype: self.dtype(),
                 context: "gelu_new is defined for float dtypes".into(),
             });
+        }
+        if self.is_cuda() {
+            let backend = device_backend()?;
+            let a = self.to_contiguous()?;
+            let buf = backend.unary(UnaryOp::GeluNew, &a.device_view()?, 0.0, 0.0, 0.0)?;
+            return Tensor::from_cuda(buf, self.shape.clone());
         }
         // f64 compute, stored back into the storage dtype (crate doctrine).
         let v = self.to_f64s();
@@ -238,6 +245,13 @@ impl Tensor {
                 actual: vec![positions.len()],
                 context: "rope_positions: one position per sequence step".into(),
             });
+        }
+        if self.is_cuda() {
+            let src = self.to_contiguous()?;
+            let batch = src.numel() / (seq * d);
+            let backend = device_backend()?;
+            let buf = backend.rope(&src.device_view()?, batch, 1, seq, d, theta, positions)?;
+            return Tensor::from_cuda(buf, self.shape.clone());
         }
         let src = self.to_contiguous()?;
         let half = d / 2;

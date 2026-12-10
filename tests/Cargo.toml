@@ -64,6 +64,10 @@ name = "gpu_phase8"
 path = "gpu/gpu_phase8.rs"
 
 [[test]]
+name = "gpu_phase23"
+path = "gpu/gpu_phase23.rs"
+
+[[test]]
 name = "integration_phase8"
 path = "integration/phase8.rs"
 

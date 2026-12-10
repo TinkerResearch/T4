@@ -1,0 +1,768 @@
+//! Phase 23 — end-to-end GPU training integration (acceptance tests).
+//!
+//! These tests exercise the **device-resident** execution path:
+//! `Tensor -> Autograd -> Model -> LoRA/QLoRA -> Loss -> Optimizer ->
+//! Trainer`, asserting at every step that the data really is on the GPU
+//! (`tensor.device()`), that gradients exist there, and that parameters
+//! actually change.
+//!
+//! They need a real CUDA device **and** a build with `cuda-kernels`
+//! (`cargo test --features cuda-kernels -p t4-testsuite --test gpu_phase23`).
+//! Without either, every test prints a SKIP line with the reason and
+//! returns — never a silent pass. There is no CPU fallback inside these
+//! tests: a "GPU" run that silently executes on the host would fail the
+//! device assertions.
+
+use std::path::PathBuf;
+
+use t4_autograd::nn as ann;
+use t4_autograd::Var;
+use t4_core::{DType, Device, Shape};
+use t4_models::lora::{enable_lora, LoraConfig};
+use t4_models::qlora::{enable_qlora, QloraConfig};
+use t4_models::{demo, from_pretrained, CausalLM};
+use t4_optim::{AdamW, Optimizer};
+use t4_quant::FourBitScheme;
+use t4_tensor::Tensor;
+use t4_trainer::{
+    latest_checkpoint, restore_checkpoint, LrSchedule, Trainer, TrainerConfig, TrainingBatch,
+    TrainingMode,
+};
+
+/// `T4_REQUIRE_GPU=1` turns a skip into a hard failure (the Colab
+/// validation sets it, so a broken build can never look like a pass).
+fn require_gpu() -> bool {
+    matches!(std::env::var("T4_REQUIRE_GPU"), Ok(v) if v != "0")
+}
+
+fn skip(reason: String) {
+    if require_gpu() {
+        panic!("GPU PHASE 23: REQUIRED but unavailable — {reason}");
+    }
+    println!("GPU PHASE 23: SKIP — {reason}");
+}
+
+/// The CUDA device, or `None` when this machine cannot run the path.
+fn gpu_device() -> Option<Device> {
+    // Installs the CUDA backend into the tensor engine (idempotent).
+    if let Err(e) = t4_kernels::install_gpu_backend() {
+        skip(format!("backend install failed: {e}"));
+        return None;
+    }
+    if let Err(e) = t4_cuda::CudaContext::new(0) {
+        skip(format!("no usable CUDA device: {e}"));
+        return None;
+    }
+    let dev = Device::Cuda { index: 0 };
+    // A real allocation proves the backend end to end (driver + kernels).
+    match Tensor::zeros_on(dev, Shape::new(vec![1]).unwrap(), DType::F32) {
+        Ok(_) => Some(dev),
+        Err(e) => {
+            skip(format!("device allocation failed: {e}"));
+            None
+        }
+    }
+}
+
+macro_rules! gpu_or_skip {
+    () => {
+        match gpu_device() {
+            Some(d) => d,
+            None => return,
+        }
+    };
+}
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(tag: &str) -> Scratch {
+    let dir = std::env::temp_dir()
+        .join(format!("t4_phase23_{}", std::process::id()))
+        .join(tag);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    Scratch(dir)
+}
+
+/// A fresh copy of the demo checkpoint (independent Vars, host-side).
+fn demo_model(tag: &str) -> (Scratch, CausalLM) {
+    let dir = scratch(tag);
+    demo::write_demo_checkpoint(&dir.0).expect("write demo checkpoint");
+    let model = from_pretrained(dir.0.to_str().unwrap()).expect("load demo model");
+    (dir, model)
+}
+
+fn ids_tensor(rows: usize, seq: usize, seed: u64) -> Tensor {
+    let n = rows * seq;
+    let vals: Vec<f64> = (0..n)
+        .map(|i| ((i as u64 * 31 + seed * 17) % 97) as f64)
+        .collect();
+    Tensor::from_f64s(vals, Shape::new(vec![rows, seq]).unwrap(), DType::I64).unwrap()
+}
+
+fn batches(n: usize) -> Vec<TrainingBatch> {
+    (0..n)
+        .map(|i| TrainingBatch::from_ids(ids_tensor(2, 8, i as u64)))
+        .collect()
+}
+
+fn full_ft_config(lr: f64, epochs: usize) -> TrainerConfig {
+    TrainerConfig {
+        mode: TrainingMode::FullFinetuning,
+        epochs,
+        batch_size: 2,
+        gradient_accumulation: 1,
+        learning_rate: lr,
+        schedule: LrSchedule::Constant,
+        max_grad_norm: Some(1.0),
+        checkpoint_every_steps: None,
+        auto_recovery: false,
+        seed: 7,
+        ..Default::default()
+    }
+}
+
+fn params_snapshot(model: &CausalLM) -> Vec<(String, Vec<f64>)> {
+    model
+        .named_parameters()
+        .iter()
+        .map(|(n, v)| (n.clone(), v.data().to_f64s()))
+        .collect()
+}
+
+fn assert_all_params_on(model: &CausalLM, device: Device, what: &str) {
+    for (name, v) in model.named_parameters() {
+        assert_eq!(
+            v.data().device(),
+            device,
+            "{what}: parameter '{name}' is not on {device}"
+        );
+    }
+}
+
+fn max_abs_diff(a: &[f64], b: &[f64]) -> f64 {
+    assert_eq!(a.len(), b.len(), "compared tensors have different sizes");
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f64::max)
+}
+
+// ---------------------------------------------------------------------------
+// 1. CUDA tensor allocation and arithmetic
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gpu_tensor_alloc_and_arithmetic_match_cpu() {
+    let dev = gpu_or_skip!();
+
+    // Allocation: zeros/ones/full are real device buffers.
+    let z = Tensor::zeros_on(dev, Shape::new(vec![4, 5]).unwrap(), DType::F32).unwrap();
+    assert_eq!(z.device(), dev);
+    assert!(z.is_cuda());
+    assert!(z.to_f64s().iter().all(|&v| v == 0.0));
+    let o = Tensor::ones_on(dev, Shape::new(vec![3]).unwrap(), DType::F32).unwrap();
+    assert_eq!(o.device(), dev);
+    assert_eq!(o.to_f64s(), vec![1.0, 1.0, 1.0]);
+
+    // Elementwise + broadcast + matmul + reduce + softmax, against the CPU.
+    let a_host = Tensor::rand(Shape::new(vec![4, 5]).unwrap(), DType::F32, 3).unwrap();
+    let b_host = Tensor::rand(Shape::new(vec![5, 6]).unwrap(), DType::F32, 4).unwrap();
+    let bias_host = Tensor::rand(Shape::new(vec![6]).unwrap(), DType::F32, 5).unwrap();
+    let a = a_host.to_device(dev).unwrap();
+    let b = b_host.to_device(dev).unwrap();
+    let bias = bias_host.to_device(dev).unwrap();
+
+    let mm_gpu = a.matmul(&b).unwrap().add(&bias).unwrap();
+    assert_eq!(mm_gpu.device(), dev);
+    let mm_cpu = a_host.matmul(&b_host).unwrap().add(&bias_host).unwrap();
+    let d = max_abs_diff(&mm_gpu.to_f64s(), &mm_cpu.to_f64s());
+    assert!(d < 1e-5, "matmul+bias differs from CPU by {d}");
+
+    let t_gpu = a.transpose(0, 1).unwrap().mul_scalar(2.0).unwrap();
+    assert_eq!(t_gpu.device(), dev);
+    let t_cpu = a_host.transpose(0, 1).unwrap().mul_scalar(2.0).unwrap();
+    assert!(max_abs_diff(&t_gpu.to_f64s(), &t_cpu.to_f64s()) < 1e-6);
+
+    let s_gpu = mm_gpu.sum_all().unwrap();
+    assert_eq!(s_gpu.device(), dev);
+    assert!(
+        (s_gpu.item_f64().unwrap() - mm_cpu.sum_all().unwrap().item_f64().unwrap()).abs() < 1e-3
+    );
+
+    let sm_gpu = mm_gpu.softmax().unwrap();
+    assert_eq!(sm_gpu.device(), dev);
+    let sm_cpu = mm_cpu.softmax().unwrap();
+    assert!(
+        max_abs_diff(&sm_gpu.to_f64s(), &sm_cpu.to_f64s()) < 1e-6,
+        "softmax differs from CPU"
+    );
+
+    // A strided view (transpose) is handled by the strided copy kernel.
+    let view = mm_gpu.transpose(0, 1).unwrap();
+    assert_eq!(view.dims(), vec![6, 4]);
+    assert_eq!(view.device(), dev);
+    let view_cpu = mm_cpu.transpose(0, 1).unwrap();
+    assert!(max_abs_diff(&view.to_f64s(), &view_cpu.to_f64s()) < 1e-5);
+}
+
+// ---------------------------------------------------------------------------
+// 2. GPU-resident transformer forward pass
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gpu_transformer_forward_is_device_resident() {
+    let dev = gpu_or_skip!();
+    let (_dir, mut model) = demo_model("forward");
+    let moved = model.to_device(dev).unwrap();
+    assert!(moved > 0, "no parameter moved to the device");
+    assert_all_params_on(&model, dev, "forward");
+
+    let ids = ids_tensor(2, 8, 11);
+    let logits = model.forward(&ids).unwrap();
+    assert_eq!(
+        logits.data().device(),
+        dev,
+        "logits must stay on the device"
+    );
+    assert_eq!(logits.dims(), vec![2, 8, 97]);
+    let vals = logits.data().to_f64s();
+    assert!(
+        vals.iter().all(|v| v.is_finite()),
+        "logits contain non-finite values"
+    );
+
+    // Same weights, host path: the device forward must agree numerically.
+    let (_dir2, cpu_model) = demo_model("forward_cpu");
+    let cpu_logits = cpu_model.forward(&ids).unwrap();
+    assert_eq!(cpu_logits.data().device(), Device::Cpu);
+    let d = max_abs_diff(&vals, &cpu_logits.data().to_f64s());
+    assert!(
+        d < 1e-3,
+        "device forward differs from the CPU reference by {d}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Causal LM loss
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gpu_causal_lm_loss_matches_cpu() {
+    let dev = gpu_or_skip!();
+    let (_dir, mut model) = demo_model("loss");
+    model.to_device(dev).unwrap();
+    let ids = ids_tensor(2, 8, 21);
+    let logits = model.forward(&ids).unwrap();
+    let loss = ann::causal_lm_loss(&logits, &ids).unwrap();
+    assert_eq!(
+        loss.data().device(),
+        dev,
+        "the loss must be computed on the device"
+    );
+    assert_eq!(loss.data().numel(), 1);
+    let gpu_loss = loss.data().item_f64().unwrap();
+    assert!(gpu_loss.is_finite() && gpu_loss > 0.0, "loss {gpu_loss}");
+
+    let (_dir2, cpu_model) = demo_model("loss_cpu");
+    let cpu_logits = cpu_model.forward(&ids).unwrap();
+    let cpu_loss = ann::causal_lm_loss(&cpu_logits, &ids)
+        .unwrap()
+        .data()
+        .item_f64()
+        .unwrap();
+    assert!(
+        (gpu_loss - cpu_loss).abs() < 1e-3,
+        "device loss {gpu_loss} vs CPU {cpu_loss}"
+    );
+
+    // Masked variant (assistant-only labels) takes the same fused path.
+    let labels = Tensor::from_f64s(
+        (0..16)
+            .map(|i| if i % 3 == 0 { -100.0 } else { (i % 97) as f64 })
+            .collect(),
+        Shape::new(vec![2, 8]).unwrap(),
+        DType::I64,
+    )
+    .unwrap();
+    let masked = ann::causal_lm_loss_masked(&logits, &labels, -100).unwrap();
+    assert_eq!(masked.data().device(), dev);
+    assert!(masked.data().item_f64().unwrap().is_finite());
+}
+
+// ---------------------------------------------------------------------------
+// 4. Backpropagation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gpu_backward_produces_device_gradients() {
+    let dev = gpu_or_skip!();
+    let (_dir, mut model) = demo_model("backward");
+    model.to_device(dev).unwrap();
+    let ids = ids_tensor(2, 8, 31);
+    let logits = model.forward(&ids).unwrap();
+    let loss = ann::causal_lm_loss(&logits, &ids).unwrap();
+    loss.backward().unwrap();
+
+    let mut checked = 0usize;
+    for (name, v) in model.named_parameters() {
+        if !v.requires_grad() {
+            continue;
+        }
+        let g = v
+            .grad()
+            .unwrap_or_else(|| panic!("no gradient for '{name}'"));
+        assert_eq!(g.device(), dev, "gradient of '{name}' left the device");
+        assert_eq!(g.dims(), v.dims(), "gradient shape for '{name}'");
+        let vals = g.to_f64s();
+        assert!(
+            vals.iter().all(|x| x.is_finite()),
+            "gradient of '{name}' not finite"
+        );
+        assert!(
+            vals.iter().any(|&x| x != 0.0),
+            "gradient of '{name}' is all zeros — the graph is detached"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no trainable parameter received a gradient");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Parameter updates (AdamW on the device)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gpu_adamw_updates_parameters_in_place_on_device() {
+    let dev = gpu_or_skip!();
+    let (_dir, mut model) = demo_model("update");
+    model.to_device(dev).unwrap();
+
+    // One manual step: forward -> backward -> clip -> AdamW.
+    let ids = ids_tensor(2, 8, 41);
+    let logits = model.forward(&ids).unwrap();
+    let loss = ann::causal_lm_loss(&logits, &ids).unwrap();
+    loss.backward().unwrap();
+    let params: Vec<Var> = model
+        .named_parameters()
+        .into_iter()
+        .filter(|(_, v)| v.requires_grad())
+        .map(|(_, v)| v)
+        .collect();
+    let refs: Vec<&Var> = params.iter().collect();
+    let norm = t4_autograd::clip_grad_norm(&refs, 1.0).unwrap();
+    assert!(norm.is_finite());
+
+    let before = params_snapshot(&model);
+    let mut opt = AdamW::new(1e-2, 0.9, 0.999, 1e-8, 0.0);
+    opt.step(&refs).unwrap();
+    let after = params_snapshot(&model);
+
+    let mut changed = 0usize;
+    for ((name, b), (_, a)) in before.iter().zip(after.iter()) {
+        assert_eq!(a.len(), b.len());
+        let d = max_abs_diff(a, b);
+        if d > 0.0 {
+            changed += 1;
+        }
+        assert!(d.is_finite(), "parameter '{name}' became non-finite");
+    }
+    assert!(changed > 0, "AdamW did not change a single parameter");
+    // The update itself must stay on the device.
+    assert_all_params_on(&model, dev, "after AdamW");
+    // Optimizer state lives on the device too.
+    assert!(
+        opt.device_state_len() > 0,
+        "no device optimizer state was created"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. Multiple consecutive training steps
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gpu_trainer_runs_multiple_steps_and_keeps_state_on_device() {
+    let dev = gpu_or_skip!();
+    let (_dir, mut model) = demo_model("steps");
+    model.to_device(dev).unwrap();
+    let before = params_snapshot(&model);
+    let batches = batches(3);
+    let trainer = Trainer::new(full_ft_config(1e-2, 1));
+    let run = trainer
+        .train_supervised(&mut model, &batches, None)
+        .unwrap();
+
+    assert!(
+        run.steps_done >= 3,
+        "expected >= 3 optimizer steps, got {}",
+        run.steps_done
+    );
+    assert_eq!(run.micro_losses.len(), 3, "one loss per micro-batch");
+    for (i, l) in run.micro_losses.iter().enumerate() {
+        assert!(l.is_finite(), "loss {i} is not finite: {l}");
+    }
+    let after = params_snapshot(&model);
+    let changed = before
+        .iter()
+        .zip(after.iter())
+        .filter(|((_, b), (_, a))| max_abs_diff(a, b) > 0.0)
+        .count();
+    assert!(changed > 0, "the trainer did not update any parameter");
+    assert_all_params_on(&model, dev, "after training");
+}
+
+// ---------------------------------------------------------------------------
+// 7. LoRA training on the device
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gpu_lora_training_updates_only_adapters() {
+    let dev = gpu_or_skip!();
+    let (_dir, mut model) = demo_model("lora");
+    enable_lora(
+        &mut model,
+        &LoraConfig {
+            rank: 2,
+            alpha: 4.0,
+            target_modules: Vec::new(),
+            seed: 7,
+            dropout: 0.0,
+        },
+    )
+    .unwrap();
+    model.to_device(dev).unwrap();
+    assert_all_params_on(&model, dev, "lora base");
+    for (name, v) in model.lora_parameters() {
+        assert_eq!(
+            v.data().device(),
+            dev,
+            "adapter '{name}' is not on the device"
+        );
+    }
+
+    let base_before: Vec<Vec<f64>> = model
+        .named_parameters()
+        .iter()
+        .map(|(_, v)| v.data().to_f64s())
+        .collect();
+    let adapter_before: Vec<Vec<f64>> = model
+        .lora_parameters()
+        .iter()
+        .map(|(_, v)| v.data().to_f64s())
+        .collect();
+
+    let mut cfg = full_ft_config(1e-2, 1);
+    cfg.mode = TrainingMode::Lora;
+    let trainer = Trainer::new(cfg);
+    let run = trainer
+        .train_supervised(&mut model, &batches(2), None)
+        .unwrap();
+    assert!(run.steps_done >= 2);
+    assert!(run.micro_losses.iter().all(|l| l.is_finite()));
+
+    let base_after: Vec<Vec<f64>> = model
+        .named_parameters()
+        .iter()
+        .map(|(_, v)| v.data().to_f64s())
+        .collect();
+    for (i, (b, a)) in base_before.iter().zip(base_after.iter()).enumerate() {
+        assert_eq!(
+            b, a,
+            "frozen base parameter {i} changed during LoRA training"
+        );
+    }
+    let adapter_after: Vec<Vec<f64>> = model
+        .lora_parameters()
+        .iter()
+        .map(|(_, v)| v.data().to_f64s())
+        .collect();
+    let changed = adapter_before
+        .iter()
+        .zip(adapter_after.iter())
+        .filter(|(b, a)| max_abs_diff(a, b) > 0.0)
+        .count();
+    assert!(
+        changed > 0,
+        "no adapter weight changed during LoRA training"
+    );
+    assert_all_params_on(&model, dev, "after LoRA training");
+}
+
+// ---------------------------------------------------------------------------
+// 8. NF4 QLoRA training on the device
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gpu_qlora_nf4_training_runs_on_device() {
+    let dev = gpu_or_skip!();
+    let (_dir, mut model) = demo_model("qlora");
+    enable_qlora(
+        &mut model,
+        &QloraConfig {
+            scheme: FourBitScheme::Nf4,
+            group_size: 8,
+            double_quant: false,
+            lora: LoraConfig {
+                rank: 2,
+                alpha: 4.0,
+                target_modules: Vec::new(),
+                seed: 7,
+                dropout: 0.0,
+            },
+        },
+    )
+    .unwrap();
+    model.to_device(dev).unwrap();
+    assert!(model.has_qlora());
+    assert_all_params_on(&model, dev, "qlora base");
+
+    // The device path dequantizes the packed payload with the CUDA kernel;
+    // the CPU path decodes it in `t4_quant::linear_4bit`. Same checkpoint,
+    // same payload: the logits must agree.
+    let (_cpu_dir, mut cpu_model) = demo_model("qlora_cpu");
+    enable_qlora(
+        &mut cpu_model,
+        &QloraConfig {
+            scheme: FourBitScheme::Nf4,
+            group_size: 8,
+            double_quant: false,
+            lora: LoraConfig {
+                rank: 2,
+                alpha: 4.0,
+                target_modules: Vec::new(),
+                seed: 7,
+                dropout: 0.0,
+            },
+        },
+    )
+    .unwrap();
+    let ids = ids_tensor(2, 8, 46);
+    let gpu_logits = model.forward(&ids).unwrap();
+    let cpu_logits = cpu_model.forward(&ids).unwrap();
+    assert_eq!(gpu_logits.data().device(), dev);
+    let qdiff = max_abs_diff(&gpu_logits.data().to_f64s(), &cpu_logits.data().to_f64s());
+    assert!(
+        qdiff < 2e-3,
+        "device NF4 forward differs from CPU by {qdiff}"
+    );
+    let dequant_before: Vec<Vec<f64>> = model
+        .named_parameters()
+        .iter()
+        .map(|(_, v)| v.data().to_f64s())
+        .collect();
+    let adapter_before: Vec<Vec<f64>> = model
+        .lora_parameters()
+        .iter()
+        .map(|(_, v)| v.data().to_f64s())
+        .collect();
+
+    let mut cfg = full_ft_config(1e-2, 1);
+    cfg.mode = TrainingMode::Qlora;
+    let trainer = Trainer::new(cfg);
+    let run = trainer
+        .train_supervised(&mut model, &batches(2), None)
+        .unwrap();
+    assert!(
+        run.steps_done >= 2,
+        "QLoRA run took {} steps",
+        run.steps_done
+    );
+    assert!(run.micro_losses.iter().all(|l| l.is_finite()));
+
+    // The dequantized NF4 base is frozen bit-for-bit; the adapters moved.
+    let dequant_after: Vec<Vec<f64>> = model
+        .named_parameters()
+        .iter()
+        .map(|(_, v)| v.data().to_f64s())
+        .collect();
+    for (i, (b, a)) in dequant_before.iter().zip(dequant_after.iter()).enumerate() {
+        assert_eq!(
+            b, a,
+            "quantized base parameter {i} changed during QLoRA training"
+        );
+    }
+    let adapter_after: Vec<Vec<f64>> = model
+        .lora_parameters()
+        .iter()
+        .map(|(_, v)| v.data().to_f64s())
+        .collect();
+    let changed = adapter_before
+        .iter()
+        .zip(adapter_after.iter())
+        .filter(|(b, a)| max_abs_diff(a, b) > 0.0)
+        .count();
+    assert!(
+        changed > 0,
+        "no adapter weight changed during QLoRA training"
+    );
+    assert_all_params_on(&model, dev, "after QLoRA training");
+}
+
+// ---------------------------------------------------------------------------
+// 9. Checkpoint round-trip
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gpu_checkpoint_round_trip_restores_device_state() {
+    let dev = gpu_or_skip!();
+    let dir = scratch("checkpoint");
+    let (_model_dir, mut model) = demo_model("checkpoint_src");
+    model.to_device(dev).unwrap();
+    let out = dir.0.join("run");
+    let mut cfg = full_ft_config(1e-2, 1);
+    cfg.checkpoint_every_steps = Some(1);
+    let trainer = Trainer::new(cfg);
+    let run = trainer
+        .train_supervised(&mut model, &batches(2), Some(out.to_str().unwrap()))
+        .unwrap();
+    assert!(run.steps_done >= 2);
+    let trained = params_snapshot(&model);
+    let ckpt = run
+        .checkpoints
+        .last()
+        .cloned()
+        .or_else(|| latest_checkpoint(&out))
+        .expect("the run wrote no checkpoint");
+
+    // Fresh host-side model, moved to the device, then restored.
+    let (_fresh_dir, mut fresh) = demo_model("checkpoint_dst");
+    fresh.to_device(dev).unwrap();
+    let mut opt = AdamW::new(1e-2, 0.9, 0.999, 1e-8, 0.0);
+    let state = restore_checkpoint(&fresh, &mut opt, &ckpt).unwrap();
+    assert!(state.step >= 2, "restored step {}", state.step);
+    assert_all_params_on(&fresh, dev, "after restore");
+
+    let restored = params_snapshot(&fresh);
+    for ((name, a), (_, b)) in trained.iter().zip(restored.iter()) {
+        assert!(
+            max_abs_diff(a, b) == 0.0,
+            "restored parameter '{name}' is not bit-identical to the trained one"
+        );
+    }
+    // The optimizer state came back as device state: one more step must
+    // run entirely on the GPU.
+    assert!(
+        opt.device_state_len() > 0,
+        "restored optimizer state is not on the device"
+    );
+    let ids = ids_tensor(2, 8, 91);
+    let logits = fresh.forward(&ids).unwrap();
+    let loss = ann::causal_lm_loss(&logits, &ids).unwrap();
+    loss.backward().unwrap();
+    let params: Vec<Var> = fresh
+        .named_parameters()
+        .into_iter()
+        .filter(|(_, v)| v.requires_grad())
+        .map(|(_, v)| v)
+        .collect();
+    let refs: Vec<&Var> = params.iter().collect();
+    opt.step(&refs).unwrap();
+    assert_all_params_on(&fresh, dev, "after resumed step");
+}
+
+// ---------------------------------------------------------------------------
+// 10. Numerical correctness against the CPU reference
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gpu_matches_cpu_reference_for_forward_loss_grads_and_one_step() {
+    let dev = gpu_or_skip!();
+    let (_dir, mut gpu_model) = demo_model("numerics_gpu");
+    let (_dir2, cpu_model) = demo_model("numerics_cpu");
+    gpu_model.to_device(dev).unwrap();
+    assert_eq!(cpu_model.device(), Device::Cpu);
+
+    let ids = ids_tensor(2, 8, 5);
+    let labels = Tensor::from_f64s(
+        (0..16).map(|i| (i * 7 % 97) as f64).collect(),
+        Shape::new(vec![2, 8]).unwrap(),
+        DType::I64,
+    )
+    .unwrap();
+
+    // Forward + loss.
+    let g_logits = gpu_model.forward(&ids).unwrap();
+    let c_logits = cpu_model.forward(&ids).unwrap();
+    let fwd = max_abs_diff(&g_logits.data().to_f64s(), &c_logits.data().to_f64s());
+    assert!(fwd < 1e-3, "forward logits differ by {fwd}");
+
+    let g_loss = ann::causal_lm_loss(&g_logits, &labels).unwrap();
+    let c_loss = ann::causal_lm_loss(&c_logits, &labels).unwrap();
+    let gl = g_loss.data().item_f64().unwrap();
+    let cl = c_loss.data().item_f64().unwrap();
+    assert!((gl - cl).abs() < 1e-4, "loss {gl} vs CPU {cl}");
+
+    // Gradients of every parameter.
+    g_loss.backward().unwrap();
+    c_loss.backward().unwrap();
+    let mut worst = 0.0f64;
+    let mut worst_name = String::new();
+    for ((name, gv), (_, cv)) in gpu_model
+        .named_parameters()
+        .iter()
+        .zip(cpu_model.named_parameters().iter())
+    {
+        let g = gv
+            .grad()
+            .unwrap_or_else(|| panic!("no GPU grad for '{name}'"));
+        let c = cv
+            .grad()
+            .unwrap_or_else(|| panic!("no CPU grad for '{name}'"));
+        let d = max_abs_diff(&g.to_f64s(), &c.to_f64s());
+        if d > worst {
+            worst = d;
+            worst_name = name.clone();
+        }
+    }
+    assert!(
+        worst < 5e-4,
+        "gradient '{worst_name}' differs from CPU by {worst}"
+    );
+
+    // One AdamW step with identical hyperparameters.
+    let g_params: Vec<Var> = gpu_model
+        .named_parameters()
+        .into_iter()
+        .filter(|(_, v)| v.requires_grad())
+        .map(|(_, v)| v)
+        .collect();
+    let c_params: Vec<Var> = cpu_model
+        .named_parameters()
+        .into_iter()
+        .filter(|(_, v)| v.requires_grad())
+        .map(|(_, v)| v)
+        .collect();
+    let grefs: Vec<&Var> = g_params.iter().collect();
+    let crefs: Vec<&Var> = c_params.iter().collect();
+    let mut gopt = AdamW::new(1e-3, 0.9, 0.999, 1e-8, 0.01);
+    let mut copt = AdamW::new(1e-3, 0.9, 0.999, 1e-8, 0.01);
+    gopt.step(&grefs).unwrap();
+    copt.step(&crefs).unwrap();
+
+    let mut worst_step = 0.0f64;
+    let mut worst_step_name = String::new();
+    for ((name, gv), (_, cv)) in gpu_model
+        .named_parameters()
+        .iter()
+        .zip(cpu_model.named_parameters().iter())
+    {
+        let d = max_abs_diff(&gv.data().to_f64s(), &cv.data().to_f64s());
+        if d > worst_step {
+            worst_step = d;
+            worst_step_name = name.clone();
+        }
+    }
+    // The device path runs AdamW in F32 while the CPU reference keeps F64
+    // moments; a few ulp per element is expected, divergence is not.
+    assert!(
+        worst_step < 2e-5,
+        "parameter '{worst_step_name}' after one step differs from CPU by {worst_step}"
+    );
+}

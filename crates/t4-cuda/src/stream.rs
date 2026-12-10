@@ -6,7 +6,7 @@
 //! RAII and degrade to the same clear `Error::Cuda` as the rest of the
 //! layer when no driver is present.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use t4_core::Result;
 
@@ -15,7 +15,7 @@ use crate::driver::{check, driver, CUevent, CUstream};
 
 /// An owned CUDA stream.
 pub struct CudaStream {
-    ctx: Rc<crate::context::CtxInner>,
+    ctx: Arc<crate::context::CtxInner>,
     stream: CUstream,
 }
 
@@ -27,7 +27,7 @@ impl CudaStream {
         let mut stream: CUstream = std::ptr::null_mut();
         unsafe { check((d.cu_stream_create)(&mut stream, 0x01))? }; // CU_STREAM_NON_BLOCKING
         Ok(CudaStream {
-            ctx: Rc::clone(&ctx.inner),
+            ctx: Arc::clone(&ctx.inner),
             stream,
         })
     }

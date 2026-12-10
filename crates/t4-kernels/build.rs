@@ -29,16 +29,21 @@ fn main() {
     let sources = [
         "common/fill.cu",
         "common/reduce.cu",
+        "common/elementwise.cu",
+        "common/reduce_axis.cu",
         "normalization/rmsnorm.cu",
         "attention/rope.cu",
         "attention/softmax.cu",
         "attention/flash_attn.cu",
+        "attention/rope_positions.cu",
         "matmul/swiglu.cu",
         "matmul/matmul.cu",
         "lora/lora_add.cu",
         "quantization/dequant_nf4.cu",
         "quantization/dequant_nf4_dq.cu",
         "optimizers/adamw_f32.cu",
+        "index/gather.cu",
+        "loss/cross_entropy.cu",
     ];
     let mut objects = Vec::new();
     for src in sources {

@@ -11,6 +11,7 @@
 
 use t4_core::{DType, Error, Result, Shape};
 
+use crate::device::{device_backend, require_same_device};
 use crate::tensor::Tensor;
 
 /// Minimal arithmetic trait so the blocked kernel works for f32 and f64.
@@ -112,6 +113,14 @@ impl Tensor {
             });
         }
 
+        if self.is_cuda() || other.is_cuda() {
+            require_same_device(self.device(), other.device(), "matmul")?;
+            let a = self.to_layout_contiguous()?;
+            let b = other.to_layout_contiguous()?;
+            let backend = device_backend()?;
+            let buf = backend.matmul(&a.device_view()?, &b.device_view()?, m, k, n)?;
+            return Tensor::from_cuda(buf, Shape::new(vec![m, n])?);
+        }
         let a = self.to_layout_contiguous()?;
         let b = other.to_layout_contiguous()?;
         let out_shape = Shape::new(vec![m, n])?;
@@ -168,6 +177,14 @@ impl Tensor {
                 context: "batched_matmul requires identical dtypes".into(),
             });
         }
+        if self.is_cuda() || other.is_cuda() {
+            require_same_device(self.device(), other.device(), "batched_matmul")?;
+            let a = self.to_layout_contiguous()?;
+            let b = other.to_layout_contiguous()?;
+            let backend = device_backend()?;
+            let buf = backend.batched_matmul(&a.device_view()?, &b.device_view()?, bs, m, k, n)?;
+            return Tensor::from_cuda(buf, Shape::new(vec![bs, m, n])?);
+        }
         let a = self.to_layout_contiguous()?;
         let b = other.to_layout_contiguous()?;
         let mut rows: Vec<f64> = Vec::with_capacity(bs * m * n);
@@ -208,6 +225,18 @@ impl Tensor {
                 expected: vec![k],
                 actual: vec![k2],
                 context: "matmul_naive: inner dims must agree".into(),
+            });
+        }
+        if self.is_cuda() || other.is_cuda() {
+            return Err(Error::UnsupportedDevice {
+                device: if self.is_cuda() {
+                    self.device()
+                } else {
+                    other.device()
+                },
+                context: "matmul_naive is the host reference kernel; use matmul on device \
+                          tensors"
+                    .into(),
             });
         }
         let a = self.to_f64s();

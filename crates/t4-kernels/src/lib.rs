@@ -24,6 +24,20 @@
 
 use t4_core::Result;
 
+mod ffi_phase23;
+pub mod gpu;
+
+pub use ffi_phase23::*;
+pub use gpu::{install_gpu_backend, GpuBackend};
+
+/// True when this build compiled the CUDA kernels (`cuda-kernels`).
+///
+/// Reports the build, not the hardware: a `true` here still needs a
+/// driver + device at run time.
+pub const fn cuda_kernels_compiled() -> bool {
+    cfg!(feature = "cuda-kernels")
+}
+
 /// Metadata for one CUDA kernel (used by autotuning and docs).
 #[derive(Debug, Clone)]
 pub struct KernelSpec {

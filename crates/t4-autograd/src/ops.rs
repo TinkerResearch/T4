@@ -117,6 +117,24 @@ pub fn dropout(x: &Var, p: f64, seed: u64) -> Result<Var> {
     if p == 0.0 {
         return Ok(x.clone());
     }
+    if x.data().is_cuda() {
+        // Device path: the mask kernel reproduces the CPU splitmix64
+        // stream exactly, and the multiply stays on the device.
+        let backend = t4_tensor::device_backend()?;
+        let xd = x.data().to_contiguous()?;
+        let mask_buf = backend.dropout(&xd.device_view()?, p, seed)?;
+        let mask = Tensor::from_cuda(mask_buf, xd.shape().clone())?;
+        let data = xd.mul(&mask)?;
+        if !x.requires_grad() {
+            return Ok(Var::from_tensor(data, false));
+        }
+        let mask_b = mask.clone();
+        let hist = History {
+            parents: vec![x.clone()],
+            backward: Box::new(move |g| Ok(vec![Some(g.mul(&mask_b)?)])),
+        };
+        return Ok(make_var(data, Some(hist)));
+    }
     let x = x.clone();
     let mut state = if seed == 0 {
         0x9E37_79B9_7F4A_7C15
@@ -328,7 +346,7 @@ pub fn sum_all(x: &Var) -> Result<Var> {
             parents: vec![x.clone()],
             backward: Box::new(move |g| {
                 // d(sum)/dx = ones(x.shape) * g (broadcast of the scalar).
-                let ones = Tensor::ones(Shape::new(d.clone())?, dt)?;
+                let ones = Tensor::ones_on(g.device(), Shape::new(d.clone())?, dt)?;
                 let full = ones.mul(g)?;
                 Ok(vec![Some(full)])
             }),
@@ -347,7 +365,7 @@ pub fn mean_all(x: &Var) -> Result<Var> {
         |_| History {
             parents: vec![x.clone()],
             backward: Box::new(move |g| {
-                let ones = Tensor::ones(Shape::new(d.clone())?, g.dtype())?;
+                let ones = Tensor::ones_on(g.device(), Shape::new(d.clone())?, g.dtype())?;
                 let scaled = g.mul_scalar(1.0 / n)?;
                 let full = ones.mul(&scaled)?;
                 Ok(vec![Some(full)])

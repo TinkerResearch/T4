@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use t4_core::{bcast_strides, broadcast_shapes, DType, Device, Error, Result, Shape};
 
+use crate::device::{device_backend, CudaStorage, DeviceView};
 use crate::storage::Storage;
 
 /// An immutable, shareable tensor: typed storage + shape + strides.
@@ -129,6 +130,58 @@ impl Tensor {
         Tensor::from_storage(Storage::from_f64s(data, dtype), shape)
     }
 
+    /// Zero tensor on `device` (allocated directly on a GPU when requested).
+    pub fn zeros_on(device: Device, shape: Shape, dtype: DType) -> Result<Tensor> {
+        match device {
+            Device::Cpu => Tensor::zeros(shape, dtype),
+            Device::Cuda { .. } => {
+                if dtype != DType::F32 {
+                    return Err(Error::UnsupportedDtype {
+                        dtype,
+                        context: "zeros_on: device tensors are F32-only".into(),
+                    });
+                }
+                let backend = device_backend()?;
+                let buf = backend.alloc_f32(device, shape.numel())?;
+                Tensor::from_storage(Storage::Cuda(Arc::new(CudaStorage::new(buf))), shape)
+            }
+        }
+    }
+
+    /// Ones tensor on `device`.
+    pub fn ones_on(device: Device, shape: Shape, dtype: DType) -> Result<Tensor> {
+        Tensor::full_on(device, shape, dtype, 1.0)
+    }
+
+    /// Constant-filled tensor on `device`.
+    pub fn full_on(device: Device, shape: Shape, dtype: DType, value: f64) -> Result<Tensor> {
+        match device {
+            Device::Cpu => Tensor::full(shape, dtype, value),
+            Device::Cuda { .. } => {
+                let t = Tensor::zeros_on(device, shape, dtype)?;
+                let backend = device_backend()?;
+                let cuda = t
+                    .storage
+                    .cuda()
+                    .expect("zeros_on(Cuda) built a device tensor");
+                backend.fill_f32(cuda.buffer().as_ref(), value as f32)?;
+                Ok(t)
+            }
+        }
+    }
+
+    /// A host-built f32 tensor uploaded to `device`.
+    pub fn from_f32s_on(device: Device, data: Vec<f32>, shape: Shape) -> Result<Tensor> {
+        let host = Tensor::from_f32s(data, shape)?;
+        host.to_device(device)
+    }
+
+    /// Deterministic pseudo-random tensor on `device` (same values as the
+    /// CPU generator — the stream is defined in host code).
+    pub fn rand_on(device: Device, shape: Shape, dtype: DType, seed: u64) -> Result<Tensor> {
+        Tensor::rand(shape, dtype, seed)?.to_device(device)
+    }
+
     /// Deterministic pseudo-random uniform tensor in `[-1, 1)`.
     ///
     /// Uses a hand-rolled xorshift64* generator seeded by `seed`: results are
@@ -209,9 +262,39 @@ impl Tensor {
         Arc::clone(&self.storage)
     }
 
-    /// The device this tensor lives on (CPU in Phase 1-2).
+    /// The device this tensor lives on.
     pub fn device(&self) -> Device {
-        Device::Cpu
+        self.storage.device()
+    }
+
+    /// True when the tensor is device-resident (CUDA).
+    pub fn is_cuda(&self) -> bool {
+        self.storage.is_cuda()
+    }
+
+    /// The device view the backend consumes (device tensors only).
+    ///
+    /// Public because the GPU engine (`t4-kernels`) and the autograd
+    /// device paths hand views to `DeviceBackend`; it never exposes host
+    /// memory.
+    pub fn device_view(&self) -> Result<DeviceView<'_>> {
+        let cuda = self.storage.cuda().ok_or_else(|| {
+            Error::InvalidArgument(
+                "device_view: tensor is not device-resident (internal misuse)".into(),
+            )
+        })?;
+        Ok(DeviceView::new(
+            cuda.buffer().as_ref(),
+            self.offset,
+            self.dims(),
+            self.strides(),
+        ))
+    }
+
+    /// Wrap a freshly allocated device buffer with an explicit shape
+    /// (the inverse of [`Tensor::device_view`]).
+    pub fn from_cuda(buf: Arc<dyn crate::device::DeviceBuffer>, shape: Shape) -> Result<Tensor> {
+        Tensor::from_storage(Storage::Cuda(Arc::new(CudaStorage::new(buf))), shape)
     }
 
     /// Row-major contiguity of the *layout* (offset may still be non-zero —
@@ -225,20 +308,50 @@ impl Tensor {
         self.offset == 0 && self.is_layout_contiguous()
     }
 
-    /// Move to another device. GPU placement becomes available with the
-    /// CUDA kernel integration; today the call reports explicitly instead
-    /// of pretending.
+    /// Move to another device.
+    ///
+    /// * CPU → CUDA uploads a contiguous F32 copy (other dtypes are
+    ///   rejected explicitly; there is no silent down-cast).
+    /// * CUDA → CPU downloads the logical content.
+    /// * CUDA → CUDA (another index) round-trips through the host.
+    ///
+    /// Moving to CUDA requires an installed GPU backend
+    /// (`t4_kernels::install_gpu_backend()`); without one the call reports
+    /// `NotImplemented` instead of pretending the tensor moved.
     pub fn to_device(&self, device: Device) -> Result<Tensor> {
-        match device {
-            Device::Cpu => Ok(self.clone()),
-            Device::Cuda { .. } => Err(Error::UnsupportedDevice {
-                device,
-                context: "tensor-level GPU storage lands with the CUDA kernel integration \
-                          (ROADMAP Phase 2/8); use t4_cuda::CudaBuffer for explicit \
-                          host<->device transfers today"
-                    .into(),
-            }),
+        if self.device() == device {
+            return Ok(self.clone());
         }
+        match (self.device(), device) {
+            (Device::Cpu, Device::Cuda { .. }) => {
+                if self.dtype() != DType::F32 {
+                    return Err(Error::UnsupportedDtype {
+                        dtype: self.dtype(),
+                        context: "to_device(Cuda): only F32 tensors are device-resident \
+                                  (convert with to_dtype(DType::F32) on the host first)"
+                            .into(),
+                    });
+                }
+                let backend = device_backend()?;
+                let vals = self.to_f32s();
+                let buf = backend.upload_f32(device, &vals)?;
+                Tensor::from_cuda(buf, self.shape.clone())
+            }
+            (Device::Cuda { .. }, Device::Cpu) => {
+                let vals = self.to_f64s();
+                Tensor::from_storage(Storage::from_f64s(vals, self.dtype()), self.shape.clone())
+            }
+            (Device::Cuda { .. }, Device::Cuda { .. }) => {
+                let host = self.to_device(Device::Cpu)?;
+                host.to_device(device)
+            }
+            (Device::Cpu, Device::Cpu) => Ok(self.clone()),
+        }
+    }
+
+    /// Host copy of a device tensor (identity for CPU tensors).
+    pub fn to_cpu(&self) -> Result<Tensor> {
+        self.to_device(Device::Cpu)
     }
 
     // ------------------------------------------------------------------
@@ -321,6 +434,12 @@ impl Tensor {
     pub fn to_contiguous(&self) -> Result<Tensor> {
         if self.is_contiguous() {
             return Ok(self.clone());
+        }
+        if self.storage.is_cuda() {
+            let backend = device_backend()?;
+            let view = self.device_view()?;
+            let buf = backend.copy(&view, self.dims())?;
+            return Tensor::from_cuda(buf, self.shape.clone());
         }
         if self.is_layout_contiguous() {
             // Offset-only view: copy the used range to a fresh tensor.
@@ -496,6 +615,14 @@ impl Tensor {
     pub fn to_dtype(&self, dtype: DType) -> Result<Tensor> {
         if dtype == self.dtype() {
             return Ok(self.clone());
+        }
+        if self.storage.is_cuda() {
+            return Err(Error::UnsupportedDtype {
+                dtype,
+                context: "device tensors are F32-only; move to the host with \
+                          to_device(Device::Cpu) before converting dtype"
+                    .into(),
+            });
         }
         let data = self.to_f64s();
         Tensor::from_storage(Storage::from_f64s(data, dtype), self.shape.clone())

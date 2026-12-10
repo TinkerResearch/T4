@@ -80,6 +80,16 @@ struct AdamState {
     numel: usize,
 }
 
+/// Per-parameter Adam moments for a **device-resident** parameter: the
+/// same F32 math the fused `t4_adamw_f32` kernel runs, kept on the GPU so
+/// the optimizer state never leaves the device between steps.
+#[derive(Debug, Clone)]
+struct DeviceAdamState {
+    t: u64,
+    m: Tensor,
+    v: Tensor,
+}
+
 /// AdamW (decoupled weight decay), Phase 5 — implemented from the
 /// reference recipe (Loshchilov & Hutter 2019, as PyTorch/HF ship it):
 ///
@@ -107,6 +117,7 @@ pub struct AdamW {
     pub eps: f64,
     pub weight_decay: f64,
     state: HashMap<usize, AdamState>,
+    device_state: HashMap<usize, DeviceAdamState>,
 }
 
 impl AdamW {
@@ -120,6 +131,7 @@ impl AdamW {
             eps,
             weight_decay,
             state: HashMap::new(),
+            device_state: HashMap::new(),
         }
     }
 
@@ -135,7 +147,12 @@ impl AdamW {
 
     /// Number of parameters carrying optimizer state.
     pub fn state_len(&self) -> usize {
-        self.state.len()
+        self.state.len() + self.device_state.len()
+    }
+
+    /// Number of parameters whose Adam moments live on a CUDA device.
+    pub fn device_state_len(&self) -> usize {
+        self.device_state.len()
     }
 
     fn validate(&self) -> Result<()> {
@@ -166,6 +183,68 @@ impl AdamW {
         Ok(())
     }
 
+    /// Fused device update: the parameter, gradient and both moments stay
+    /// on the GPU for the whole step (the kernel returns the updated
+    /// parameter buffer, which becomes the Var's new data).
+    fn step_device(&mut self, p: &Var, g: &Tensor) -> Result<()> {
+        let numel = p.numel();
+        if g.numel() != numel {
+            return Err(Error::ShapeMismatch {
+                expected: p.dims(),
+                actual: g.dims().to_vec(),
+                context: "AdamW: gradient shape differs from parameter".into(),
+            });
+        }
+        let device = p.data().device();
+        let shape = Shape::new(p.dims())?;
+        let lr = self.lr as f32;
+        let (beta1, beta2, eps, wd) = (
+            self.beta1 as f32,
+            self.beta2 as f32,
+            self.eps as f32,
+            self.weight_decay as f32,
+        );
+        let entry = match self.device_state.get_mut(&p.id()) {
+            Some(st) => st,
+            None => {
+                let zeros = || Tensor::zeros_on(device, shape.clone(), DType::F32);
+                self.device_state.insert(
+                    p.id(),
+                    DeviceAdamState {
+                        t: 0,
+                        m: zeros()?,
+                        v: zeros()?,
+                    },
+                );
+                self.device_state
+                    .get_mut(&p.id())
+                    .expect("just inserted device state")
+            }
+        };
+        entry.t += 1;
+        let hp = t4_tensor::AdamwParams {
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay: wd,
+            step: entry.t,
+        };
+        let backend = t4_tensor::device_backend()?;
+        let pd = p.data().to_contiguous()?;
+        let gd = g.to_contiguous()?;
+        let new_buf = backend.adamw(
+            &pd.device_view()?,
+            &gd.device_view()?,
+            entry.m.device_view()?.buf,
+            entry.v.device_view()?.buf,
+            &hp,
+            numel,
+        )?;
+        let new = Tensor::from_cuda(new_buf, shape)?;
+        p.set_data(new)
+    }
+
     /// Export the optimizer state keyed by **parameter name** (for
     /// checkpoints): for each named parameter with state, three tensors —
     /// `m.<name>` (F64), `v.<name>` (F64), `t.<name>` (I64 scalar).
@@ -176,6 +255,22 @@ impl AdamW {
     pub fn export_state(&self, params: &[(&str, &Var)]) -> Result<Vec<(String, Tensor)>> {
         let mut out = Vec::new();
         for (name, p) in params {
+            if let Some(st) = self.device_state.get(&p.id()) {
+                let dims = st.m.numel();
+                out.push((
+                    format!("m.{name}"),
+                    Tensor::from_f64s(st.m.to_f64s(), Shape::new(vec![dims])?, DType::F64)?,
+                ));
+                out.push((
+                    format!("v.{name}"),
+                    Tensor::from_f64s(st.v.to_f64s(), Shape::new(vec![dims])?, DType::F64)?,
+                ));
+                out.push((
+                    format!("t.{name}"),
+                    Tensor::from_f64s(vec![st.t as f64], Shape::new(vec![1])?, DType::I64)?,
+                ));
+                continue;
+            }
             let Some(st) = self.state.get(&p.id()) else {
                 continue; // never-updated parameter: nothing to save
             };
@@ -247,7 +342,16 @@ impl AdamW {
                     m.len()
                 )));
             }
-            self.state.insert(var.id(), AdamState { t, m, v, numel });
+            if var.data().is_cuda() {
+                let shape = Shape::new(var.dims())?;
+                let device = var.data().device();
+                let mt = Tensor::from_f64s(m, shape.clone(), DType::F32)?.to_device(device)?;
+                let vt = Tensor::from_f64s(v, shape, DType::F32)?.to_device(device)?;
+                self.device_state
+                    .insert(var.id(), DeviceAdamState { t, m: mt, v: vt });
+            } else {
+                self.state.insert(var.id(), AdamState { t, m, v, numel });
+            }
             restored += 1;
         }
         let _ = restored;
@@ -269,6 +373,10 @@ impl Optimizer for AdamW {
                     dtype: p.dtype(),
                     context: "AdamW: parameters must be a float dtype".into(),
                 });
+            }
+            if p.data().is_cuda() {
+                self.step_device(p, &g)?;
+                continue;
             }
             let gv = g.to_contiguous()?.to_f64s();
             let pv = p.data().to_contiguous()?.to_f64s();
@@ -545,6 +653,14 @@ impl Optimizer for AdamW8Bit {
                     dtype: p.dtype(),
                     context: "AdamW8Bit: parameters must be a float dtype".into(),
                 });
+            }
+            if p.data().is_cuda() {
+                return Err(Error::NotImplemented(
+                    "AdamW8Bit has no device implementation yet: its block-wise INT8 moment \
+                     state is a host-side quantization path. Use OptimizerKind::AdamW for \
+                     CUDA training (fused t4_adamw_f32 with device-resident F32 moments)"
+                        .into(),
+                ));
             }
             let gv = g.to_contiguous()?.to_f64s();
             let pv = p.data().to_contiguous()?.to_f64s();
