@@ -32,8 +32,14 @@ pub fn run(_args: &[String]) -> Result<()> {
     if !devices.is_empty() {
         let stats = t4_cuda::memory_stats();
         println!(
-            "cuda allocations: {} live, {} bytes (peak {} bytes, {} total)",
-            stats.live_buffers, stats.allocated_bytes, stats.peak_bytes, stats.total_allocations
+            "cuda allocations: {} live, {} bytes (peak {} bytes, {} alloc / {} free, {} \
+             accounting errors)",
+            stats.live_buffers,
+            stats.allocated_bytes,
+            stats.peak_bytes,
+            stats.total_allocations,
+            stats.total_frees,
+            stats.accounting_errors
         );
     }
     #[cfg(feature = "cuda-kernels")]

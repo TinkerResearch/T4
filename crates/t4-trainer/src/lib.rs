@@ -2311,6 +2311,46 @@ mod tests {
     }
 
     #[test]
+    fn optimizer_steps_are_window_based_not_batch_based() {
+        // Phase 23.2 regression: an optimizer update happens on a full
+        // accumulation window or on the epoch-end flush of a partial one, so
+        // a batch count is not a step count. The Phase 23.1 GPU report fed
+        // one batch per required step and landed on 2/1/1 updates instead of
+        // 3/2/2; sizing the workload as `steps * gradient_accumulation` is
+        // the fix, and the extra micro-batch below keeps the partial-window
+        // flush covered.
+        let model = LlamaCausalLM::new(&toy_config(64), 7, t4_core::DType::F64).unwrap();
+        let m = t4_models::CausalLM::Llama(model);
+        let cfg = TrainerConfig {
+            mode: TrainingMode::FullFinetuning,
+            epochs: 1,
+            batch_size: 2,
+            gradient_accumulation: 2,
+            learning_rate: 1e-2,
+            schedule: LrSchedule::Constant,
+            max_grad_norm: Some(1.0),
+            ..Default::default()
+        };
+        let steps_for = |n_batches: usize| {
+            let batches = toy_batches(n_batches, 2, 8, 64);
+            Trainer::new(cfg.clone())
+                .train(&m, &batches, None)
+                .unwrap()
+                .steps_done
+        };
+
+        assert_eq!(steps_for(3), 2, "3 batches = 1 window + 1 epoch-end flush");
+        assert_eq!(steps_for(2), 1, "one full window");
+        assert_eq!(steps_for(6), 3, "3 required steps => 3 windows");
+        assert_eq!(
+            steps_for(7),
+            4,
+            "a leftover micro-batch flushes at epoch end"
+        );
+        assert_eq!(steps_for(4), 2, "2 required steps => 2 windows");
+    }
+
+    #[test]
     fn lora_mode_trains_adapters_only_and_checkpoints() {
         use t4_models::lora::{enable_lora, LoraConfig};
 

@@ -1,7 +1,6 @@
 //! GPU memory buffers: alloc / free / copy / fill, plus host transfers.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use t4_core::{DType, Error, Result, Shape};
 use t4_tensor::{Storage, Tensor};
@@ -11,48 +10,147 @@ use crate::driver::{check, driver, CUdeviceptr};
 
 /// Process-wide CUDA allocation counters (v1.0.2). `peak_bytes` is the
 /// high-water mark of live device bytes; `total_allocations` counts every
-/// successful `cuMemAlloc` (leak probes compare live vs allocated).
-#[derive(Debug, Clone, Copy, Default)]
+/// successful `cuMemAlloc`, `total_frees` every `cuMemFree` that returned
+/// success (leak probes compare live vs allocated vs freed).
+///
+/// Every field is monotonic except `allocated_bytes`/`live_buffers`, which
+/// rise on allocation and fall on the *final* release of the underlying
+/// allocation. They saturate at zero instead of wrapping: an unmatched free
+/// increments [`MemoryStats::accounting_errors`] and prints a diagnostic, so
+/// a broken accounting path fails loudly rather than reporting 2^64-12 bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemoryStats {
     pub allocated_bytes: u64,
     pub peak_bytes: u64,
     pub live_buffers: u64,
     pub total_allocations: u64,
+    pub total_frees: u64,
+    /// Frees that did not balance: a `cuMemFree` that failed, or a free with
+    /// no recorded live allocation (double free, or a counter rebase while a
+    /// buffer was still live). Always 0 in a healthy run.
+    pub accounting_errors: u64,
 }
 
-static ALLOCATED: AtomicU64 = AtomicU64::new(0);
-static PEAK: AtomicU64 = AtomicU64::new(0);
-static LIVE: AtomicU64 = AtomicU64::new(0);
-static TOTAL: AtomicU64 = AtomicU64::new(0);
-
-/// Current CUDA allocation counters.
-pub fn memory_stats() -> MemoryStats {
-    MemoryStats {
-        allocated_bytes: ALLOCATED.load(Ordering::Relaxed),
-        peak_bytes: PEAK.load(Ordering::Relaxed),
-        live_buffers: LIVE.load(Ordering::Relaxed),
-        total_allocations: TOTAL.load(Ordering::Relaxed),
+impl MemoryStats {
+    /// True when nothing is live and every free balanced.
+    pub fn is_balanced(&self) -> bool {
+        self.live_buffers == 0 && self.allocated_bytes == 0 && self.accounting_errors == 0
     }
 }
 
-/// Reset the counters (the leak probe's baseline).
-pub fn reset_memory_stats() {
-    ALLOCATED.store(0, Ordering::Relaxed);
-    PEAK.store(0, Ordering::Relaxed);
-    LIVE.store(0, Ordering::Relaxed);
-    TOTAL.store(0, Ordering::Relaxed);
+/// One consistent snapshot of the counters. A single mutex (rather than
+/// four independent atomics) keeps the fields mutually consistent: an
+/// allocation is either fully counted or not counted at all, and a reader
+/// never observes bytes without the buffer count.
+#[derive(Debug, Default)]
+struct Counters {
+    allocated_bytes: u64,
+    peak_bytes: u64,
+    live_buffers: u64,
+    total_allocations: u64,
+    total_frees: u64,
+    accounting_errors: u64,
+}
+
+static COUNTERS: Mutex<Counters> = Mutex::new(Counters {
+    allocated_bytes: 0,
+    peak_bytes: 0,
+    live_buffers: 0,
+    total_allocations: 0,
+    total_frees: 0,
+    accounting_errors: 0,
+});
+
+/// The counter lock. Poisoning is irrelevant here (the guarded state is a
+/// plain struct with no invariants a panic could break), and a `Drop` must
+/// never panic, so the poisoned value is used as-is.
+fn counters() -> MutexGuard<'static, Counters> {
+    COUNTERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Current CUDA allocation counters.
+pub fn memory_stats() -> MemoryStats {
+    let c = counters();
+    MemoryStats {
+        allocated_bytes: c.allocated_bytes,
+        peak_bytes: c.peak_bytes,
+        live_buffers: c.live_buffers,
+        total_allocations: c.total_allocations,
+        total_frees: c.total_frees,
+        accounting_errors: c.accounting_errors,
+    }
+}
+
+/// Rebase the counters (the leak probe's baseline).
+///
+/// Refuses to run while any buffer is live: zeroing the counters under live
+/// buffers is exactly how a later free used to wrap them (the Phase 23.2
+/// underflow). The caller must drop its buffers first.
+pub fn reset_memory_stats() -> Result<()> {
+    let mut c = counters();
+    if c.live_buffers != 0 {
+        return Err(Error::InvalidArgument(format!(
+            "reset_memory_stats: {} CUDA buffer(s) ({} bytes) are still live; a counter \
+             baseline needs a quiescent allocator",
+            c.live_buffers, c.allocated_bytes
+        )));
+    }
+    *c = Counters::default();
+    Ok(())
 }
 
 fn record_alloc(bytes: usize) {
-    let now = ALLOCATED.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64;
-    PEAK.fetch_max(now, Ordering::Relaxed);
-    LIVE.fetch_add(1, Ordering::Relaxed);
-    TOTAL.fetch_add(1, Ordering::Relaxed);
+    let mut c = counters();
+    c.allocated_bytes = c
+        .allocated_bytes
+        .checked_add(bytes as u64)
+        .expect("CUDA allocated-bytes counter overflowed u64");
+    c.live_buffers = c
+        .live_buffers
+        .checked_add(1)
+        .expect("CUDA live-buffer counter overflowed u64");
+    c.total_allocations = c
+        .total_allocations
+        .checked_add(1)
+        .expect("CUDA allocation counter overflowed u64");
+    c.peak_bytes = c.peak_bytes.max(c.allocated_bytes);
 }
 
 fn record_free(bytes: usize) {
-    ALLOCATED.fetch_sub(bytes as u64, Ordering::Relaxed);
-    LIVE.fetch_sub(1, Ordering::Relaxed);
+    let mut c = counters();
+    c.total_frees = c
+        .total_frees
+        .checked_add(1)
+        .expect("CUDA free counter overflowed u64");
+    let bytes = bytes as u64;
+    let (live_before, bytes_before) = (c.live_buffers, c.allocated_bytes);
+    if live_before == 0 || bytes_before < bytes {
+        c.accounting_errors += 1;
+        c.allocated_bytes = bytes_before.saturating_sub(bytes);
+        c.live_buffers = live_before.saturating_sub(1);
+        let errors = c.accounting_errors;
+        drop(c);
+        eprintln!(
+            "t4-cuda: memory accounting underflow — freeing {bytes} bytes with \
+             {live_before} live buffer(s) / {bytes_before} live bytes; counters \
+             saturated instead of wrapping (accounting_errors={errors})"
+        );
+        return;
+    }
+    c.allocated_bytes -= bytes;
+    c.live_buffers -= 1;
+}
+
+fn record_free_error() {
+    let errors = {
+        let mut c = counters();
+        c.accounting_errors += 1;
+        c.accounting_errors
+    };
+    eprintln!(
+        "t4-cuda: cuMemFree failed for a recorded allocation; the allocation stays counted \
+         (accounting_errors={errors})"
+    );
 }
 
 /// Raw bytes of an 8-bit integer tensor (`I8`/`U8`), bit patterns preserved
@@ -86,11 +184,16 @@ impl Drop for Allocation {
     fn drop(&mut self) {
         // Best effort free; the driver cleans up with the context anyway.
         unsafe {
-            if let Ok(d) = driver() {
-                let _ = (d.cu_ctx_set_current)(self.ctx.ctx);
-                if (d.cu_mem_free)(self.ptr) == 0 {
-                    record_free(self.len_bytes);
-                }
+            let Ok(d) = driver() else {
+                return;
+            };
+            let _ = (d.cu_ctx_set_current)(self.ctx.ctx);
+            if (d.cu_mem_free)(self.ptr) == 0 {
+                record_free(self.len_bytes);
+            } else {
+                // The allocation is still live as far as the device is
+                // concerned; keeping it counted makes the leak visible.
+                record_free_error();
             }
         }
     }
@@ -102,6 +205,31 @@ pub struct CudaBuffer {
     alloc: Arc<Allocation>,
     ptr: CUdeviceptr,
     len_bytes: usize,
+}
+
+/// A clone is another handle on the same `cuMemAlloc` allocation: it does
+/// not allocate, and it does not change the live counters. Only the last
+/// handle (the last `Arc` reference) frees the allocation.
+impl Clone for CudaBuffer {
+    fn clone(&self) -> CudaBuffer {
+        CudaBuffer {
+            alloc: Arc::clone(&self.alloc),
+            ptr: self.ptr,
+            len_bytes: self.len_bytes,
+        }
+    }
+}
+
+impl std::fmt::Debug for CudaBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CudaBuffer({:?}, ptr=0x{:x}, {} bytes)",
+            self.device(),
+            self.ptr,
+            self.len_bytes
+        )
+    }
 }
 
 // See the `CtxInner` note: device memory is not thread-affine and every
@@ -422,8 +550,28 @@ impl IntoCudaDetail for Error {
 mod tests {
     use super::*;
 
+    /// The counters are process-wide, so tests that read them must not run
+    /// concurrently with tests that allocate. Serialize the whole module
+    /// (the harness runs test functions on parallel threads by default).
+    static ACCOUNTING_LOCK: Mutex<()> = Mutex::new(());
+
+    fn accounting_lock() -> MutexGuard<'static, ()> {
+        ACCOUNTING_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A GPU context, or `None` on a machine without a driver.
+    fn ctx_or_skip() -> Option<CudaContext> {
+        CudaContext::new(0).ok()
+    }
+
+    fn baseline() {
+        reset_memory_stats().expect("no CUDA buffer is live in this test");
+        assert_eq!(memory_stats(), MemoryStats::default());
+    }
+
     #[test]
     fn buffer_roundtrip_when_gpu_present() {
+        let _guard = accounting_lock();
         let ctx = match CudaContext::new(0) {
             Ok(c) => c,
             Err(_) => return, // documented graceful skip on non-GPU machines
@@ -447,6 +595,7 @@ mod tests {
 
     #[test]
     fn zero_alloc_rejected() {
+        let _guard = accounting_lock();
         if let Ok(ctx) = CudaContext::new(0) {
             assert!(CudaBuffer::alloc(&ctx, 0).is_err());
         }
@@ -487,6 +636,7 @@ mod tests {
 
     #[test]
     fn integer_tensor_upload_roundtrips_raw_bytes_when_gpu_present() {
+        let _guard = accounting_lock();
         let Ok(ctx) = CudaContext::new(0) else {
             return; // documented graceful skip on non-GPU machines
         };
@@ -506,5 +656,226 @@ mod tests {
             CudaBuffer::from_tensor(&ctx, &f64s),
             Err(Error::UnsupportedDtype { .. })
         ));
+    }
+
+    // ---- allocation accounting regressions (Phase 23.2) -------------------
+
+    #[test]
+    fn single_allocation_and_drop_are_counted_once() {
+        let _guard = accounting_lock();
+        let Some(ctx) = ctx_or_skip() else {
+            return; // documented graceful skip on non-GPU machines
+        };
+        baseline();
+
+        let buf = CudaBuffer::alloc(&ctx, 4096).expect("alloc");
+        let live = memory_stats();
+        assert_eq!(live.live_buffers, 1);
+        assert_eq!(live.allocated_bytes, 4096);
+        assert_eq!(live.total_allocations, 1);
+        assert_eq!(live.total_frees, 0);
+        assert_eq!(live.peak_bytes, 4096);
+        assert_eq!(live.accounting_errors, 0);
+
+        drop(buf);
+        let after = memory_stats();
+        assert_eq!(after.live_buffers, 0);
+        assert_eq!(after.allocated_bytes, 0);
+        assert_eq!(after.total_allocations, 1);
+        assert_eq!(after.total_frees, 1);
+        assert_eq!(after.peak_bytes, 4096, "peak must not shrink on free");
+        assert!(after.is_balanced(), "stats after drop: {after:?}");
+    }
+
+    #[test]
+    fn multiple_allocations_and_drops_are_counted_once() {
+        let _guard = accounting_lock();
+        let Some(ctx) = ctx_or_skip() else {
+            return;
+        };
+        baseline();
+
+        let sizes = [16usize, 64, 256, 1024, 4096];
+        let bufs: Vec<CudaBuffer> = sizes
+            .iter()
+            .map(|&b| CudaBuffer::alloc(&ctx, b).expect("alloc"))
+            .collect();
+        let live = memory_stats();
+        assert_eq!(live.live_buffers, sizes.len() as u64);
+        assert_eq!(live.allocated_bytes, sizes.iter().sum::<usize>() as u64);
+        assert_eq!(live.total_allocations, sizes.len() as u64);
+        assert_eq!(live.peak_bytes, sizes.iter().sum::<usize>() as u64);
+
+        drop(bufs);
+        let after = memory_stats();
+        assert_eq!(after.live_buffers, 0);
+        assert_eq!(after.allocated_bytes, 0);
+        assert_eq!(after.total_frees, sizes.len() as u64);
+        assert!(after.is_balanced(), "stats after drop: {after:?}");
+    }
+
+    #[test]
+    fn clones_and_views_share_one_allocation() {
+        let _guard = accounting_lock();
+        let Some(ctx) = ctx_or_skip() else {
+            return;
+        };
+        baseline();
+
+        let buf = CudaBuffer::alloc(&ctx, 4096).expect("alloc");
+        let clone = buf.clone();
+        let view = buf.sub(1024, 2048).expect("sub view");
+        let view_clone = view.clone();
+
+        // Four handles, one `cuMemAlloc`.
+        let live = memory_stats();
+        assert_eq!(
+            live.live_buffers, 1,
+            "handles must not each count: {live:?}"
+        );
+        assert_eq!(live.allocated_bytes, 4096);
+        assert_eq!(live.total_allocations, 1);
+
+        // Non-final drops leave the allocation and its counters alone.
+        drop(clone);
+        drop(view_clone);
+        let mid = memory_stats();
+        assert_eq!(mid.live_buffers, 1);
+        assert_eq!(mid.allocated_bytes, 4096);
+        assert_eq!(mid.total_frees, 0, "a handle drop is not a free: {mid:?}");
+
+        drop(view);
+        assert_eq!(memory_stats().live_buffers, 1);
+
+        // The final reference releases it exactly once.
+        drop(buf);
+        let after = memory_stats();
+        assert_eq!(after.live_buffers, 0);
+        assert_eq!(after.allocated_bytes, 0);
+        assert_eq!(after.total_frees, 1);
+        assert!(after.is_balanced(), "stats after drop: {after:?}");
+    }
+
+    #[test]
+    fn failed_allocation_is_not_counted() {
+        let _guard = accounting_lock();
+        let Some(ctx) = ctx_or_skip() else {
+            return;
+        };
+        baseline();
+
+        // Zero-sized allocations are refused before the driver is called.
+        assert!(CudaBuffer::alloc(&ctx, 0).is_err());
+        assert_eq!(memory_stats(), MemoryStats::default());
+
+        // A request larger than the device fails in `cuMemAlloc`; nothing
+        // may be recorded for it.
+        let huge = (ctx.device_info().total_memory as usize)
+            .saturating_mul(2)
+            .max(1 << 40);
+        let err = CudaBuffer::alloc(&ctx, huge).expect_err("oversized allocation must fail");
+        assert!(
+            matches!(err, Error::OutOfMemory { .. } | Error::Cuda(_)),
+            "{err}"
+        );
+        let after = memory_stats();
+        assert_eq!(after.live_buffers, 0);
+        assert_eq!(after.allocated_bytes, 0);
+        assert_eq!(after.total_allocations, 0);
+        assert_eq!(after.accounting_errors, 0);
+    }
+
+    #[test]
+    fn repeated_allocation_cycles_return_to_zero() {
+        let _guard = accounting_lock();
+        let Some(ctx) = ctx_or_skip() else {
+            return;
+        };
+        baseline();
+
+        for i in 0..100usize {
+            let buf = CudaBuffer::alloc(&ctx, 1024 + i % 7).expect("alloc");
+            let sub = buf.sub(0, buf.len_bytes()).expect("view");
+            assert_eq!(memory_stats().live_buffers, 1);
+            drop(sub);
+            drop(buf);
+            let stats = memory_stats();
+            assert_eq!(stats.live_buffers, 0, "cycle {i}: {stats:?}");
+            assert_eq!(stats.allocated_bytes, 0, "cycle {i}: {stats:?}");
+        }
+        let after = memory_stats();
+        assert_eq!(after.total_allocations, 100);
+        assert_eq!(after.total_frees, 100);
+        assert_eq!(after.accounting_errors, 0);
+        assert!(after.is_balanced(), "stats after cycles: {after:?}");
+    }
+
+    #[test]
+    fn reset_refuses_to_rebase_under_live_buffers() {
+        let _guard = accounting_lock();
+        let Some(ctx) = ctx_or_skip() else {
+            return;
+        };
+        baseline();
+
+        let buf = CudaBuffer::alloc(&ctx, 128).expect("alloc");
+        let err = reset_memory_stats().expect_err("reset under a live buffer must fail");
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+        // The refused reset changed nothing.
+        assert_eq!(memory_stats().live_buffers, 1);
+        assert_eq!(memory_stats().allocated_bytes, 128);
+
+        drop(buf);
+        reset_memory_stats().expect("quiescent reset");
+        assert_eq!(memory_stats(), MemoryStats::default());
+    }
+
+    #[test]
+    fn unmatched_free_saturates_instead_of_wrapping() {
+        let _guard = accounting_lock();
+        baseline();
+
+        // Simulate a free with no recorded allocation: the counters must stay
+        // at zero (never 2^64 - n) and the imbalance must be reported.
+        record_free(12);
+        let stats = memory_stats();
+        assert_eq!(stats.allocated_bytes, 0, "underflow wrapped: {stats:?}");
+        assert_eq!(stats.live_buffers, 0, "underflow wrapped: {stats:?}");
+        assert_eq!(stats.accounting_errors, 1);
+        assert!(!stats.is_balanced());
+
+        // A failed driver free is reported the same way.
+        record_free_error();
+        assert_eq!(memory_stats().accounting_errors, 2);
+
+        baseline();
+        assert_eq!(memory_stats(), MemoryStats::default());
+    }
+
+    #[test]
+    fn accounting_helpers_are_consistent_under_threads() {
+        let _guard = accounting_lock();
+        baseline();
+
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..500 {
+                        record_alloc(64);
+                        record_free(64);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("accounting thread");
+        }
+        let stats = memory_stats();
+        assert_eq!(stats.total_allocations, 4000);
+        assert_eq!(stats.total_frees, 4000);
+        assert_eq!(stats.live_buffers, 0);
+        assert_eq!(stats.allocated_bytes, 0);
+        assert_eq!(stats.accounting_errors, 0);
+        baseline();
     }
 }
