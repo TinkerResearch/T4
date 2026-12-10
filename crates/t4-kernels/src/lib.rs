@@ -120,6 +120,32 @@ pub const NOT_COMPILED_MSG: &str = "CUDA kernels are not compiled into this buil
  see kernels/README.md";
 
 // ---------------------------------------------------------------------------
+// Buffer-size validation shared by every launch wrapper. Pure arithmetic, so
+// the overflow paths are testable without a CUDA device.
+// ---------------------------------------------------------------------------
+
+/// Byte length of `dims.iter().product()` elements of `elem_size` bytes, or
+/// `InvalidArgument` when the element count or the byte length does not fit
+/// in `usize`.
+#[cfg_attr(not(feature = "cuda-kernels"), allow(dead_code))]
+fn byte_len(name: &str, elem_size: usize, dims: &[usize]) -> Result<usize> {
+    dims.iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .and_then(|elems| elems.checked_mul(elem_size))
+        .ok_or_else(|| {
+            t4_core::Error::InvalidArgument(format!(
+                "{name}: byte size of dimensions {dims:?} x {elem_size} bytes overflows usize"
+            ))
+        })
+}
+
+/// [`byte_len`] for f32 element counts.
+#[cfg_attr(not(feature = "cuda-kernels"), allow(dead_code))]
+fn f32_bytes(name: &str, dims: &[usize]) -> Result<usize> {
+    byte_len(name, std::mem::size_of::<f32>(), dims)
+}
+
+// ---------------------------------------------------------------------------
 // Launch wrappers. Without the `cuda-kernels` feature these return the
 // honest NotImplemented error; with it, they call the compiled library
 // (see build.rs and kernels/).
@@ -129,6 +155,8 @@ pub const NOT_COMPILED_MSG: &str = "CUDA kernels are not compiled into this buil
 mod ffi {
     use t4_core::{Error, Result};
     use t4_cuda::CudaBuffer;
+
+    use super::{byte_len, f32_bytes};
 
     extern "C" {
         fn t4_fill_f32(ptr: *mut f32, value: f32, n: i64, stream: usize);
@@ -271,11 +299,9 @@ mod ffi {
         dim: usize,
         eps: f32,
     ) -> Result<()> {
-        let need = (rows * dim) * 4u64;
-        if (x.len_bytes() as u64) < need
-            || (out.len_bytes() as u64) < need
-            || (w.len_bytes() as u64) < (dim as u64) * 4
-        {
+        let need = f32_bytes("rmsnorm_f32", &[rows, dim])?;
+        let w_need = f32_bytes("rmsnorm_f32", &[dim])?;
+        if x.len_bytes() < need || out.len_bytes() < need || w.len_bytes() < w_need {
             return Err(Error::InvalidArgument(
                 "rmsnorm_f32: buffer sizes do not match rows x dim".into(),
             ));
@@ -313,8 +339,8 @@ mod ffi {
                 "rope_f32: head_dim must be even".into(),
             ));
         }
-        let need = (batch * heads * seq * dim) * 4u64;
-        if (x.len_bytes() as u64) < need || (out.len_bytes() as u64) < need {
+        let need = f32_bytes("rope_f32", &[batch, heads, seq, dim])?;
+        if x.len_bytes() < need || out.len_bytes() < need {
             return Err(Error::InvalidArgument(
                 "rope_f32: buffer sizes do not match batch x heads x seq x dim".into(),
             ));
@@ -339,8 +365,8 @@ mod ffi {
 
     /// Row softmax over `[rows, dim]` (in-place-safe: `out` may alias `x`).
     pub fn softmax_f32(x: &CudaBuffer, out: &CudaBuffer, rows: usize, dim: usize) -> Result<()> {
-        let need = (rows * dim) * 4u64;
-        if (x.len_bytes() as u64) < need || (out.len_bytes() as u64) < need {
+        let need = f32_bytes("softmax_f32", &[rows, dim])?;
+        if x.len_bytes() < need || out.len_bytes() < need {
             return Err(Error::InvalidArgument(
                 "softmax_f32: buffer sizes do not match rows x dim".into(),
             ));
@@ -367,11 +393,8 @@ mod ffi {
         out: &CudaBuffer,
         n: usize,
     ) -> Result<()> {
-        let need = n * 4u64;
-        if (gate.len_bytes() as u64) < need
-            || (up.len_bytes() as u64) < need
-            || (out.len_bytes() as u64) < need
-        {
+        let need = f32_bytes("swiglu_f32", &[n])?;
+        if gate.len_bytes() < need || up.len_bytes() < need || out.len_bytes() < need {
             return Err(Error::InvalidArgument(
                 "swiglu_f32: buffer sizes do not match n".into(),
             ));
@@ -400,11 +423,10 @@ mod ffi {
         k: usize,
         n: usize,
     ) -> Result<()> {
-        let need = |r: usize, co: usize| (r * co) * 4u64;
-        if (a.len_bytes() as u64) < need(m, k)
-            || (b.len_bytes() as u64) < need(k, n)
-            || (c.len_bytes() as u64) < need(m, n)
-        {
+        let a_need = f32_bytes("matmul_f32", &[m, k])?;
+        let b_need = f32_bytes("matmul_f32", &[k, n])?;
+        let c_need = f32_bytes("matmul_f32", &[m, n])?;
+        if a.len_bytes() < a_need || b.len_bytes() < b_need || c.len_bytes() < c_need {
             return Err(Error::InvalidArgument(
                 "matmul_f32: buffer sizes do not match m/k/n".into(),
             ));
@@ -437,11 +459,8 @@ mod ffi {
         scale: f32,
         n: usize,
     ) -> Result<()> {
-        let need = n * 4u64;
-        if (base.len_bytes() as u64) < need
-            || (delta.len_bytes() as u64) < need
-            || (out.len_bytes() as u64) < need
-        {
+        let need = f32_bytes("lora_add_f32", &[n])?;
+        if base.len_bytes() < need || delta.len_bytes() < need || out.len_bytes() < need {
             return Err(Error::InvalidArgument(
                 "lora_add_f32: buffer sizes do not match n".into(),
             ));
@@ -480,11 +499,14 @@ mod ffi {
                 "dequant_nf4_f32: group_size must be >= 1".into(),
             ));
         }
-        let row_bytes = (cols + 1) / 2;
-        let groups = (cols + group_size - 1) / group_size;
-        if (payload.len_bytes() as u64) < (rows * row_bytes) as u64
-            || (scales.len_bytes() as u64) < (rows * groups) as u64 * 4
-            || (out.len_bytes() as u64) < (rows * cols) as u64 * 4
+        let row_bytes = cols.div_ceil(2);
+        let groups = cols.div_ceil(group_size);
+        let payload_need = byte_len("dequant_nf4_f32", 1, &[rows, row_bytes])?;
+        let scales_need = f32_bytes("dequant_nf4_f32", &[rows, groups])?;
+        let out_need = f32_bytes("dequant_nf4_f32", &[rows, cols])?;
+        if payload.len_bytes() < payload_need
+            || scales.len_bytes() < scales_need
+            || out.len_bytes() < out_need
         {
             return Err(Error::InvalidArgument(
                 "dequant_nf4_f32: buffer sizes do not match rows/cols/group_size".into(),
@@ -543,10 +565,12 @@ mod ffi {
                 "flash_attn_f32: q_heads {hq} must be a positive multiple of kv_heads {hkv} (GQA)"
             )));
         }
-        if (q.len_bytes() as u64) < (batch * hq * seq * dh) as u64 * 4
-            || (k.len_bytes() as u64) < (batch * hkv * seq * dh) as u64 * 4
-            || (v.len_bytes() as u64) < (batch * hkv * seq * dh) as u64 * 4
-            || (out.len_bytes() as u64) < (batch * hq * seq * dh) as u64 * 4
+        let q_need = f32_bytes("flash_attn_f32", &[batch, hq, seq, dh])?;
+        let kv_need = f32_bytes("flash_attn_f32", &[batch, hkv, seq, dh])?;
+        if q.len_bytes() < q_need
+            || k.len_bytes() < kv_need
+            || v.len_bytes() < kv_need
+            || out.len_bytes() < q_need
         {
             return Err(Error::InvalidArgument(
                 "flash_attn_f32: buffer sizes do not match batch/heads/seq/dh".into(),
@@ -589,17 +613,17 @@ mod ffi {
         t: u64,
         n: usize,
     ) -> Result<()> {
-        let need = n as u64 * 4;
-        for buf_name in [
-            (p.len_bytes() as u64, "p"),
-            (g.len_bytes() as u64, "g"),
-            (m.len_bytes() as u64, "m"),
-            (v.len_bytes() as u64, "v"),
+        let need = f32_bytes("adamw_f32", &[n])?;
+        for (len, buf_name) in [
+            (p.len_bytes(), "p"),
+            (g.len_bytes(), "g"),
+            (m.len_bytes(), "m"),
+            (v.len_bytes(), "v"),
         ] {
-            if buf_name.0 < need {
+            if len < need {
                 return Err(Error::InvalidArgument(format!(
                     "adamw_f32: buffer {} too small for {n} f32 elements",
-                    buf_name.1
+                    buf_name
                 )));
             }
         }
@@ -607,6 +631,11 @@ mod ffi {
             return Err(Error::InvalidArgument(
                 "adamw_f32: step count t must be >= 1 (the first optimizer step)".into(),
             ));
+        }
+        if t > i64::MAX as u64 {
+            return Err(Error::InvalidArgument(format!(
+                "adamw_f32: step count {t} does not fit the kernel's i64 step type"
+            )));
         }
         unsafe {
             t4_adamw_f32(
@@ -648,11 +677,14 @@ mod ffi {
                 "dequant_nf4_dq_f32: group_size must be >= 1".into(),
             ));
         }
-        let row_bytes = (cols + 1) / 2;
-        let groups = (cols + group_size - 1) / group_size;
-        if (payload.len_bytes() as u64) < (rows * row_bytes) as u64
-            || (dq_codes.len_bytes() as u64) < (rows * groups) as u64
-            || (out.len_bytes() as u64) < (rows * cols) as u64 * 4
+        let row_bytes = cols.div_ceil(2);
+        let groups = cols.div_ceil(group_size);
+        let payload_need = byte_len("dequant_nf4_dq_f32", 1, &[rows, row_bytes])?;
+        let codes_need = byte_len("dequant_nf4_dq_f32", 1, &[rows, groups])?;
+        let out_need = f32_bytes("dequant_nf4_dq_f32", &[rows, cols])?;
+        if payload.len_bytes() < payload_need
+            || dq_codes.len_bytes() < codes_need
+            || out.len_bytes() < out_need
         {
             return Err(Error::InvalidArgument(
                 "dequant_nf4_dq_f32: buffer sizes do not match rows/cols/group_size".into(),
@@ -995,6 +1027,44 @@ pub fn dequant_nf4_dq_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f32_bytes_matches_the_element_layout() {
+        assert_eq!(f32_bytes("t", &[3, 4]).unwrap(), 48);
+        assert_eq!(f32_bytes("t", &[0, 7]).unwrap(), 0);
+        assert_eq!(f32_bytes("t", &[]).unwrap(), 4);
+    }
+
+    #[test]
+    fn f32_bytes_rejects_element_count_overflow() {
+        let err = f32_bytes("rmsnorm_f32", &[usize::MAX, 2]).unwrap_err();
+        assert!(matches!(err, t4_core::Error::InvalidArgument(_)), "{err}");
+        assert!(err.to_string().contains("rmsnorm_f32"), "{err}");
+    }
+
+    #[test]
+    fn f32_bytes_rejects_byte_length_overflow() {
+        let err = f32_bytes("softmax_f32", &[usize::MAX / 2]).unwrap_err();
+        assert!(matches!(err, t4_core::Error::InvalidArgument(_)), "{err}");
+    }
+
+    #[test]
+    fn byte_len_counts_single_byte_elements() {
+        assert_eq!(byte_len("t", 1, &[2, 3]).unwrap(), 6);
+        assert!(matches!(
+            byte_len("t", 1, &[usize::MAX, 2]).unwrap_err(),
+            t4_core::Error::InvalidArgument(_)
+        ));
+    }
+
+    #[test]
+    fn attention_and_gemm_shapes_fit_usize() {
+        assert_eq!(
+            f32_bytes("rope_f32", &[2, 8, 128, 64]).unwrap(),
+            2 * 8 * 128 * 64 * 4
+        );
+        assert_eq!(f32_bytes("matmul_f32", &[64, 64]).unwrap(), 64 * 64 * 4);
+    }
 
     #[test]
     fn registry_lists_phases() {
