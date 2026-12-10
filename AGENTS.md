@@ -91,3 +91,9 @@ fixture for the CLI, Studio and tests; keep it small (2 layers, hidden
 - `t4-studio` is a binary crate backed by `t4-studio-api`; its tests live
   in the module files. `t4-studio-ui` is a `cdylib` built by Trunk for
   `wasm32-unknown-unknown`.
+- `crates/t4-kernels/build.rs` emits `cargo:rustc-link-lib=dylib=stdc++`
+  for Linux CUDA builds. nvcc compiles the host side of every kernel with
+  the C++ compiler, so the archive needs the C++ runtime
+  (`__cxa_guard_*`, `__gxx_personality_v0`) at the final link of every
+  downstream test/binary. Do not drop it; Windows and macOS need nothing
+  extra (MSVC runtime / system libc++).
