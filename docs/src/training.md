@@ -81,6 +81,13 @@ A checkpoint directory `output/checkpoint-<step>/` holds:
 With `auto_recovery = true`, `Trainer::train` first restores the
 highest-numbered checkpoint in `out_dir` — weights, optimizer state,
 counters, loss history — and continues from the exact batch position.
+A checkpoint must describe the same function as the model it is restored
+into: rank, alpha and target modules (`adapter_config.json`) and the
+quantization scheme, group size and double-quant flag
+(`quant_config.json`) are compared, and a mismatch is refused with an
+error naming the two configs instead of silently resuming a different
+model. Checkpoints written before `adapter_config.json` existed still get
+the strict name/shape checks.
 The data engine owns shuffling; the trainer walks `batches` in order,
 so **a resumed run is bit-identical to an uninterrupted one**: the
 same loss curve, the same final weights. This is asserted in
@@ -108,11 +115,14 @@ cargo run -p t4-examples --bin finetune   # dataset → train → crash → resu
   moments) or the 8-bit AdamW (`AdamW8Bit` — block-wise INT8 moment
   state). Full-parameter modes refuse over a model with injected
   adapters — merge or reload first.
-* Training runs on the CPU engine today (f64-widened compute); GPU
-  training is Phase 8.
+* Training runs on the CPU engine by default (f64-widened compute). With
+  the `cuda-kernels` feature and `CausalLM::to_device`, the Phase 23 device
+  path keeps parameters, gradients and AdamW moments resident on the GPU;
+  see [phase23-gpu-training.md](../phase23-gpu-training.md).
 * Datasets are local JSONL files; remote fetch is Phase 11.
-* The Python `t4.Trainer` class remains the visible API stub (Phase 11
-  wrapper work) — the Rust engine above is the validated path.
+* The Python `t4.Trainer` drives this same engine (it is not a stub): see
+  [Python API](./python-api.md) for its config keys and `train(...,
+  out_dir=...)`.
 
 ## v1.0.2 — Conversational supervised fine-tuning
 

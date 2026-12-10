@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "t4"
-version = "1.0.3"
+version = "1.0.4"
 description = "T4 — Train Smarter. Train Faster. Independent LLM training acceleration framework (Rust core)."
 requires-python = ">=3.8"
 license = { text = "MIT" }
@@ -19,3 +19,9 @@ manifest-path = "../crates/t4-python/Cargo.toml"
 python-source = "."
 # The extension module inside the t4 package (crate lib name: t4_native).
 module-name = "t4.t4_native"
+# PyO3 must build the cdylib without linking libpython; without this every
+# `maturin build` fails maturin's manylinux audit. Declared here so the
+# documented commands (`maturin build --release`, `maturin develop`) work
+# verbatim; `cargo test -p t4-python` keeps the feature off and links Python
+# normally.
+features = ["extension-module"]

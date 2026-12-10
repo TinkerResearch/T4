@@ -24,6 +24,23 @@ fn make_var(data: Tensor, history: Option<History>) -> Var {
     Var::from_parts(data, history.is_some(), history)
 }
 
+/// The fused primitives below call the host reference math in `t4_tensor::nn`
+/// (`to_f64s` inside), so a device input would silently produce a host tensor
+/// inside a CUDA graph. They are not on the model's device path — the model
+/// composes device-aware primitives (`rms_norm`, `rope`, `attention`, …) —
+/// so they refuse device inputs instead of downloading them.
+fn require_host(vars: &[&Var], op: &str) -> Result<()> {
+    if let Some(v) = vars.iter().find(|v| v.data().is_cuda()) {
+        return Err(Error::UnsupportedDevice {
+            device: v.data().device(),
+            context: format!(
+                "{op} is the CPU reference implementation; keep the model on the host"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Forward + optional backward builder (mirrors `ops::with_grad`).
 fn with_grad<FR, FB>(forward: FR, requires: bool, build: FB) -> Result<Var>
 where
@@ -551,6 +568,7 @@ pub fn rope_with_positions(x: &Var, theta: f64, positions: Option<&Tensor>) -> R
 /// and the tests assert both the forward match against [`attention`] and
 /// gradient equality against the composite's gradients.
 pub fn flash_attention(q: &Var, k: &Var, v: &Var, causal: bool) -> Result<Var> {
+    require_host(&[q, k, v], "flash_attention")?;
     let (q, k, v) = (q.clone(), k.clone(), v.clone());
     let requires = q.requires_grad() || k.requires_grad() || v.requires_grad();
     // Data snapshots for the backward closure (the crate convention: leaf
@@ -583,6 +601,7 @@ pub fn flash_attention(q: &Var, k: &Var, v: &Var, causal: bool) -> Result<Var> {
 /// form to the composite [`swiglu`]'s rule (the fused forward rounds once
 /// instead of twice, so the grads match within the storage dtype's ulp).
 pub fn swiglu_fused(gate: &Var, up: &Var) -> Result<Var> {
+    require_host(&[gate, up], "swiglu_fused")?;
     let (gate, up) = (gate.clone(), up.clone());
     let (gd, ud) = (gate.data().clone(), up.data().clone());
     with_grad(
@@ -616,6 +635,7 @@ pub fn swiglu_fused(gate: &Var, up: &Var) -> Result<Var> {
 /// dw = sum_over_leading(g * x * r)
 /// ```
 pub fn rmsnorm_residual(x: &Var, weight: &Var, eps: f64) -> Result<Var> {
+    require_host(&[x, weight], "rmsnorm_residual")?;
     let (x, w) = (x.clone(), weight.clone());
     let rank = x.dims().len();
     let last = rank - 1;
@@ -673,6 +693,7 @@ pub fn rmsnorm_residual(x: &Var, weight: &Var, eps: f64) -> Result<Var> {
 /// engine the forward uses), returned in the parents' dtypes. Gradients
 /// match the composite chain's within the storage dtype's ulp.
 pub fn lora_linear_fused(x: &Var, w: &Var, a: &Var, b: &Var, scale: f64) -> Result<Var> {
+    require_host(&[x, w, a, b], "lora_linear_fused")?;
     let (x, w, a, b) = (x.clone(), w.clone(), a.clone(), b.clone());
     let requires = x.requires_grad() || w.requires_grad() || a.requires_grad() || b.requires_grad();
     // Data snapshots for the backward closure (crate convention).
@@ -1155,7 +1176,8 @@ pub fn cross_entropy_last_masked(logits: &Var, targets: &Tensor, ignore_index: i
         }
         if ti < 0 || ti >= vocab as i64 {
             return Err(Error::InvalidArgument(format!(
-                "cross_entropy_last_masked: target {ti} out of range for vocab {vocab}                  (or use the ignore index {ignore_index})"
+                "cross_entropy_last_masked: target {ti} out of range for vocab {vocab} \
+                 (or use the ignore index {ignore_index})"
             )));
         }
         let row = &lvals[i * vocab..(i + 1) * vocab];
@@ -1169,7 +1191,8 @@ pub fn cross_entropy_last_masked(logits: &Var, targets: &Tensor, ignore_index: i
     }
     if kept == 0 {
         return Err(Error::InvalidArgument(
-            "cross_entropy_last_masked: every target is the ignore index — the batch has no              training positions (check the label masking)"
+            "cross_entropy_last_masked: every target is the ignore index — the batch has no \
+             training positions (check the label masking)"
                 .into(),
         ));
     }

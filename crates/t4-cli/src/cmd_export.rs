@@ -5,7 +5,13 @@ use t4_core::{Error, Result};
 use crate::flags::Flags;
 
 pub fn run(args: &[String]) -> Result<()> {
-    let flags = Flags::parse(args, &["f16"]).map_err(Error::InvalidArgument)?;
+    let flags = Flags::parse(
+        args,
+        "export",
+        &["f16"],
+        &["model", "input", "adapter", "out", "format", "name"],
+    )
+    .map_err(Error::InvalidArgument)?;
     let model_dir = flags
         .get("model")
         .or_else(|| flags.get("input"))

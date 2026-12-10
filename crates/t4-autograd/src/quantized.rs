@@ -31,7 +31,8 @@ use crate::var::{History, Var};
 fn dequantize_4bit_device(w: &Quantized4, device: Device) -> Result<Tensor> {
     if w.scheme != FourBitScheme::Nf4 {
         return Err(Error::NotImplemented(format!(
-            "linear_4bit on CUDA supports the NF4 grid only (kernel `dequant_nf4_f32`);              this weight is {:?} — run it on the CPU or re-quantize to NF4",
+            "linear_4bit on CUDA supports the NF4 grid only (kernel `dequant_nf4_f32`); this weight is {:?} — \
+             run it on the CPU or re-quantize to NF4",
             w.scheme
         )));
     }

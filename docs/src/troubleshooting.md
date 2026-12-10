@@ -35,6 +35,28 @@ results are only reported when they actually ran.
 `Tensor::rand(seed)` and training runs are deterministic (xorshift64*);
 if you need different data, change the seed — never the code.
 
+## `unknown flag --x for `t4 train``
+v1.0.4 parses flags strictly. Check the spelling against `t4 train --help`
+(the boolean is `--assistant-only-loss`, not `--assistant-only`). Before
+v1.0.4 an unknown flag silently consumed the next argument, so a typo ran
+the job with defaults.
+
+## `checkpoint adapter config (rank …) does not match this model's injection`
+The checkpoint was written with a different LoRA recipe (rank, alpha or
+target modules) than the adapters you injected. Call `enable_lora` /
+`enable_qlora` with the checkpoint's config before resuming — alpha changes
+no tensor shape, so only `adapter_config.json` can catch it.
+
+## `resume_from_checkpoint: … is not the newest valid checkpoint`
+The trainer always resumes the newest `checkpoint-<step>` under the run
+directory. Pass the directory the error names (or move the newer
+checkpoints away).
+
+## `maturin` fails with "Your library links libpython"
+Fixed in v1.0.4: `python/pyproject.toml` declares
+`features = ["extension-module"]`. If you build from an older checkout, pass
+`--features extension-module` yourself.
+
 ## v1.0.2 — Common failures
 
 - **`no assistant tokens survive truncation`** — the conversation is longer
@@ -56,3 +78,8 @@ if you need different data, change the seed — never the code.
   `expand_quantized_base(&mut model)` first (the Python API does this for
   `save_pretrained` through a clear error rather than writing zeros).
 
+- **`unable to find library -lgdk-3` when testing or building `t4-studio`** —
+  the Tauri shell links GTK 3 and WebKitGTK. Install the dev packages
+  (`sudo apt-get install libgtk-3-dev libwebkit2gtk-4.1-dev` on
+  Debian/Ubuntu) or build/test the rest of the workspace without it
+  (`cargo test --workspace --exclude t4-studio`).

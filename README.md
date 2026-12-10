@@ -5,19 +5,26 @@ Python bindings included. Its own tensor engine, its own autograd, its own CUDA
 layer, all the way down — and a native desktop app for people who would rather
 not live in a terminal.
 
-**v1.0.3** is the T4 Studio UI/UX overhaul: a new T4 design system,
-grouped workspace navigation, dense model/dataset/experiment/checkpoint
-tables with contextual inspectors, a real training instrument, device
-monitor, log viewer and persistent settings. The engine, Python API and
-CLI are unchanged from v1.0.2, including the conversational QLoRA
-workflow (`from_pretrained(..., quantization="nf4")` → `enable_lora` →
-`Trainer(...).train()` → `save_model`). See [CHANGELOG.md](CHANGELOG.md).
+**v1.0.4** is the hardening release: no architecture changes and no new
+training features. It fixes the defects found in a full audit — strict CLI
+flag parsing (a typo used to be swallowed and the run continued with
+defaults), adapters following `set_compute_dtype`, idempotent QLoRA
+compaction that keeps double-quant metadata, adapter-config validation on
+resume, NaN-safe `allclose`, non-finite-safe `blocked_gemm`, and a maturin
+configuration that makes the documented wheel build work. The engine,
+Python API, CLI surface and checkpoint formats are preserved, including the
+conversational QLoRA workflow (`from_pretrained(..., quantization="nf4")` →
+`enable_lora` → `Trainer(...).train()` → `save_model`). See
+[CHANGELOG.md](CHANGELOG.md) and [RELEASE_v1.0.4.md](RELEASE_v1.0.4.md).
 
-**Status honesty:** no NVIDIA GPU was available in the build environment.
-The CUDA kernels and the new GPU validation suite compile but were **not
-executed**; they are `#[ignore]`d and must be run on a T4. The CPU path,
-the full supervised QLoRA workflow, Python bindings, CLI and Studio are
-tested end to end.
+**Status honesty:** the maintainers' Tesla T4 (sm_75) validation of v1.0.3
+passed 34/34 suites plus the Phase 23 end-to-end report. This release was
+prepared in an environment **without an NVIDIA GPU**, so the CUDA suites
+were not re-executed here and nothing in this release changes the CUDA
+kernels, the device backend or the launch configuration. Run
+`./scripts/v104_colab_validation.sh` on the T4 to re-establish the GPU
+result for v1.0.4; it prints and writes a machine-readable JSON report and
+exits non-zero on any failure.
 
 ---
 
@@ -60,6 +67,7 @@ cargo run -p t4-examples --bin qlora_finetune # QLoRA
 **CLI:**
 ```bash
 cargo build -p t4-cli
+./target/debug/t4 --help                      # per-command flags, strict parsing
 ./target/debug/t4 demo --out t4-demo          # tiny trainable checkpoint + data
 ./target/debug/t4 info
 ./target/debug/t4 generate --model ./model-dir --text "The capital of France is"
@@ -70,10 +78,15 @@ cargo build -p t4-cli
 **Python:**
 ```bash
 pip install maturin
-cd python && maturin build --release -i python3
+cd python && maturin build --release -i python3   # wheel: target/wheels/t4-*.whl
 pip install ../target/wheels/t4-*.whl
-# for an editable install: maturin develop --release
+# for an editable install: cd python && maturin develop --release
 ```
+
+The `extension-module` PyO3 feature is declared in `python/pyproject.toml`,
+so those commands work as written (maturin's manylinux audit rejects a
+cdylib that links `libpython`). `cargo test -p t4-python` still links Python
+normally.
 
 CI publishes downloadable build artifacts from every `t4-ci` run: Tauri
 bundles (`t4-studio-linux-*`, `t4-studio-macos-*`, `t4-studio-windows-*`),
@@ -126,10 +139,12 @@ with a clear message when no driver is present.
 
 \* The loader, device enumeration, capability gating, streams/events,
 allocation tracking and launch validation are implemented and CPU-side
-tested, but the CUDA kernels were **not executed on NVIDIA hardware** in
-this release (no GPU was available). The hardware-gated suite
-`tests/gpu/cuda_validation.rs` is `#[ignore]`d and never counts as a pass.
-See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
+tested. The CUDA kernels were validated on a Tesla T4 (sm_75) for v1.0.3
+(34/34 suites + the Phase 23 end-to-end report, maintainer-reported) and
+were **not re-executed** for v1.0.4 (no GPU in this build environment).
+The hardware-gated suite `tests/gpu/cuda_validation.rs` is `#[ignore]`d and
+never counts as a pass. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)
+and [RELEASE_v1.0.4.md](RELEASE_v1.0.4.md).
 
 ## Docs
 
@@ -138,6 +153,7 @@ See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
 - [docs/src/architecture.md](docs/src/architecture.md): how the crates fit together
 - [docs/src/roadmap.md](docs/src/roadmap.md): phase status and what is next
 - [docs/src/benchmarks.md](docs/src/benchmarks.md): only numbers we actually measured
+- [RELEASE_v1.0.4.md](RELEASE_v1.0.4.md): audit, test report, GPU handoff, known limitations
 - [CHANGELOG.md](CHANGELOG.md): release notes
 
 MIT licensed, see [LICENSE](LICENSE) for more information.

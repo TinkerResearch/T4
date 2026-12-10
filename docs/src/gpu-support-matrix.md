@@ -4,6 +4,14 @@
 ran on that GPU. Nothing below is claimed from the dev sandbox (which has
 no GPU). The runtime capability logic itself is tested CPU-side.
 
+**v1.0.4 release note (2026-12-10):** the hardening release does not
+touch the CUDA kernels, the device backend or the launch configuration.
+The maintainers' Tesla T4 (sm_75) run of v1.0.3 passed the CUDA
+validation suite, the GPU smoke test and phases 3, 6, 7, 8 and 23
+(34/34 + the Phase 23 report). That run was not repeated in this build
+environment (no GPU), so the verified column is unchanged here and
+`scripts/v104_colab_validation.sh` is the gate.
+
 **v1.0.3 release note (2026-12-09):** the Studio UI/UX release does not
 change the CUDA layer or the training backend. No GPU was available, so
 the verified column remains empty and every GPU row keeps the same

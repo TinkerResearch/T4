@@ -51,17 +51,44 @@ fn print_run(run: &TrainingRun) {
 pub fn run(args: &[String]) -> Result<()> {
     let flags = Flags::parse(
         args,
+        "train",
         &[
             "qlora-dq",
             "assistant-only-loss",
             "gradient-checkpointing",
             "packing",
         ],
+        &[
+            "model",
+            "data",
+            "mode",
+            "epochs",
+            "batch-size",
+            "grad-accum",
+            "lr",
+            "schedule",
+            "seed",
+            "seq-len",
+            "max-seq-length",
+            "optimizer",
+            "lora-rank",
+            "lora-alpha",
+            "lora-seed",
+            "qlora-scheme",
+            "qlora-group",
+            "quantization",
+            "precision",
+            "eval-data",
+            "eval-steps",
+            "save-total-limit",
+            "out",
+            "export",
+        ],
     )
     .map_err(Error::InvalidArgument)?;
     let model_dir = flags.req("model").map_err(Error::InvalidArgument)?;
     let data_path = flags.req("data").map_err(Error::InvalidArgument)?;
-    let mode = Mode::parse(flags.get("mode").unwrap_or("lora"))?;
+    let mut mode = Mode::parse(flags.get("mode").unwrap_or("lora"))?;
 
     let epochs = flags
         .usize_or("epochs", 3)
@@ -84,7 +111,13 @@ pub fn run(args: &[String]) -> Result<()> {
         .map_err(Error::InvalidArgument)?;
     let lora_seed = flags
         .f64_or("lora-seed", 7.0)
-        .map_err(Error::InvalidArgument)? as u64;
+        .map_err(Error::InvalidArgument)?;
+    if !(lora_seed.is_finite() && lora_seed >= 0.0) {
+        return Err(Error::InvalidArgument(format!(
+            "--lora-seed must be a non-negative number, got {lora_seed}"
+        )));
+    }
+    let lora_seed = lora_seed as u64;
     let qlora_group = flags
         .usize_or("qlora-group", 64)
         .map_err(Error::InvalidArgument)?;
@@ -109,6 +142,16 @@ pub fn run(args: &[String]) -> Result<()> {
             return Err(Error::InvalidArgument(format!(
                 "unknown --quantization '{q}' (nf4 | int4)"
             )));
+        }
+        // A quantized base is only resumable when the checkpoint records the
+        // quantization (quant_config.json). That is the QLoRA mode; writing
+        // a plain LoRA checkpoint over a 4-bit base would lose the scheme.
+        if mode == Mode::Lora {
+            println!(
+                "note: --quantization is set, so checkpoints are written in QLoRA mode \
+                 (--mode qlora) to record the quantization"
+            );
+            mode = Mode::Qlora;
         }
     }
     let export_fmt = flags.get("export");
@@ -221,7 +264,13 @@ pub fn run(args: &[String]) -> Result<()> {
 
     // ---- data pipeline ----------------------------------------------------
     let tok = t4_models::Tokenizer::from_model_dir(std::path::Path::new(model_dir))?;
-    let seed = flags.f64_or("seed", 42.0).map_err(Error::InvalidArgument)? as u64;
+    let seed = flags.f64_or("seed", 42.0).map_err(Error::InvalidArgument)?;
+    if !(seed.is_finite() && seed >= 0.0) {
+        return Err(Error::InvalidArgument(format!(
+            "--seed must be a non-negative number, got {seed}"
+        )));
+    }
+    let seed = seed as u64;
     let optimizer = match flags.get("optimizer").unwrap_or("adamw") {
         "adamw" => OptimizerKind::AdamW,
         "adamw8bit" => OptimizerKind::AdamW8Bit,

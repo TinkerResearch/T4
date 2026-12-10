@@ -412,6 +412,31 @@ fn train_missing_dataset_is_a_loud_error() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn unknown_flag_is_refused_instead_of_silently_ignored() {
+    let root = scratch("train-unknown-flag");
+    write_checkpoint(&root).unwrap();
+    let data = write_dataset(&root).unwrap();
+    // `--assistant-only` is not a flag (the real one is
+    // `--assistant-only-loss`). It used to be parsed as a value flag,
+    // swallowing `--epochs` and training with defaults.
+    let (_, e, code) = run(t4()
+        .arg("train")
+        .arg("--model")
+        .arg(root.to_str().unwrap())
+        .arg("--data")
+        .arg(data.to_str().unwrap())
+        .arg("--assistant-only")
+        .arg("--epochs")
+        .arg("1")
+        .arg("--out")
+        .arg(root.join("out").to_str().unwrap()));
+    assert_ne!(code, Some(0));
+    assert!(e.contains("unknown flag --assistant-only"), "{e}");
+    assert!(!root.join("out").exists(), "a refused run must not train");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // The trainer API is linked here so the test binary exercises the same
 // surface the CLI drives (compile-time guarantee the versions line up).
 #[allow(dead_code)]

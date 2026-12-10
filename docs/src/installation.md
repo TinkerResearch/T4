@@ -105,6 +105,8 @@ PYTHONPATH=python python3 -c "import t4; print(t4.device_info())"
 - `t4-memory` device pool: `--features cuda`
 - `t4-kernels` CUDA kernels: `--features cuda-kernels` (requires nvcc;
   set `T4_CUDA_ARCH`, default sm_75). The build path is exercised on
-  Linux; the kernels were not run on NVIDIA hardware for v1.0.3.
+  Linux; the kernels ran on a Tesla T4 (sm_75) for v1.0.3 and were not
+  re-executed for v1.0.4 (no GPU in the release environment). Run
+  `./scripts/v104_colab_validation.sh` to re-validate on hardware.
 - PyPI/Conda publication is not part of this release; the wheel is the
   deliverable.

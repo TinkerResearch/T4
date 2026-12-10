@@ -97,7 +97,7 @@ model.merge_lora()                          # W <- W + (alpha/r) B A; returns ta
 
 # QLoRA (Phase 7 through Python since Phase 11)
 n = model.enable_qlora(rank=8, alpha=16.0, group_size=64, nf4=True,
-                       double_quant=False, targets=None, seed=7)
+                       double_quant=False, targets=None, seed=7, dropout=0.0)
 model.save_qlora_adapter("./my-qlora")     # + quant_config.json
 model.load_qlora_adapter("./my-qlora")
 model.merge_qlora()
@@ -151,9 +151,36 @@ run = trainer.train("data.jsonl", out_dir="./runs/exp1")
 ```
 
 The constructor takes a config dict, keyword arguments, or both
-(keywords win). `out_dir` receives the checkpoints (with auto-recovery
-resuming bit-exactly, like the Rust engine); the model's directory must
-carry the `tokenizer.json` the data pipeline reads.
+(keywords win). `out_dir` is an argument of `train()`, **not** a config
+key: `trainer.train("data.jsonl", out_dir="./runs/exp1")`. It receives the
+checkpoints (auto-recovery resumes bit-exactly, like the Rust engine); the
+model's directory must carry the `tokenizer.json` the data pipeline reads.
+
+Accepted config keys (values are type-checked and raise `ValueError` when
+wrong; unrecognised keys are ignored, Hugging Face style, so a copied
+`TrainingArguments`-shaped dict does not fail):
+
+| Key | Aliases | Default |
+| --- | --- | --- |
+| `mode` | — | `lora` (or `qlora` when the model is already quantized) |
+| `epochs` | `num_train_epochs` | 3 |
+| `batch_size` | `per_device_train_batch_size` | 2 |
+| `gradient_accumulation` | `gradient_accumulation_steps` | 4 |
+| `learning_rate` | — | 2e-4 |
+| `schedule` | `lr_scheduler_type` | `linear` |
+| `warmup_steps`, `max_grad_norm`, `seed` | — | 10, 1.0, 42 |
+| `weight_decay`, `adam_beta1`, `adam_beta2`, `adam_eps` | — | 0.01, 0.9, 0.999, 1e-8 |
+| `seq_len` | `max_seq_length`, `max_seq_len` | 64 |
+| `max_steps`, `checkpoint_every_steps`, `save_total_limit` | — | unset |
+| `eval_every_steps` | `eval_steps` | unset |
+| `early_stopping_patience` | — | unset |
+| `optimizer` | — | `adamw` (`adamw` \| `adamw8bit`) |
+| `assistant_only_loss`, `gradient_checkpointing`, `packing` | — | `false`, `false`, `false` |
+| `train_on_eos`, `auto_recovery` | — | `true`, `true` |
+| `ignore_index` | — | -100 |
+
+Because unknown keys are ignored, a misspelled key never errors — check
+`trainer.config()` to see what the trainer actually parsed.
 
 
 ## RLTrainer (Phases 10+12)
@@ -278,6 +305,15 @@ print(run["epoch_losses"], run["tokens_per_sec"], run["eval_losses"])
 trainer.save_model("./finetuned")          # adapter dir for LoRA/QLoRA
 trainer.resume_from_checkpoint("./out/checkpoint-100")
 ```
+
+`resume_from_checkpoint(dir)` validates the directory and arms the next
+`train()`. The trainer always resumes the **newest** valid
+`checkpoint-<step>` under the run directory, so passing an older one raises
+`ValueError` naming the directory that would be used. The checkpoint must
+describe the same function as the freshly injected adapters: rank, alpha
+and target modules (`adapter_config.json`) and the quantization scheme,
+group size and double-quant flag (`quant_config.json`) are compared, and a
+mismatch is refused instead of silently training a different model.
 
 The older API (`Trainer(model, mode="lora", ...).train("data.jsonl")`)
 still works for text-only JSONL. `T4Model.load_adapter(dir)` picks the

@@ -86,6 +86,11 @@ pub struct TransformerBlock {
     /// payloads (no dense dequantized copy resident). Set by
     /// `t4_models::qlora::compact_quantized_base`.
     pub qlora_payload_only: bool,
+    /// The `qlora_dq` halves have been folded into the payload's group
+    /// scales (by `compact_quantized_base`). Kept separately from
+    /// `qlora_payload_only` so a compact → expand → compact round trip
+    /// does not fold them twice.
+    pub qlora_dq_folded: bool,
     /// v1.0.2 activation checkpointing: recompute each sublayer in
     /// backward instead of storing its intermediates.
     pub gradient_checkpointing: bool,
@@ -151,6 +156,7 @@ impl TransformerBlock {
             qlora: Vec::new(),
             qlora_dq: Vec::new(),
             qlora_payload_only: false,
+            qlora_dq_folded: false,
             gradient_checkpointing: false,
         })
     }

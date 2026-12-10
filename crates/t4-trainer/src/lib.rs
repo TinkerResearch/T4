@@ -1201,7 +1201,10 @@ impl Trainer {
                 // backward sees the same seed (it runs before the next
                 // forward changes it).
                 t4_autograd::set_dropout_seed(self.config.seed.wrapping_add(micro_total as u64));
-                t4_autograd::set_dropout_active(true);
+                // The guard deactivates dropout on every exit path, including
+                // the `?` below: a failed micro-batch must not leave the
+                // process-wide flag on for the caller's next forward.
+                let _dropout = DropoutScope::new();
                 let (loss, tokens) = src.loss(model, idx, self.config.ignore_index)?;
                 let value = loss.data().item_f64()?;
                 if !value.is_finite() {
@@ -1212,7 +1215,7 @@ impl Trainer {
                 }
                 let scaled = div_scalar(&loss, accum as f64)?;
                 scaled.backward()?;
-                t4_autograd::set_dropout_active(false);
+                drop(_dropout);
                 run.micro_losses.push(value);
                 micro_total += 1;
                 epoch_micros_here += 1;
@@ -1538,6 +1541,23 @@ impl LrScheduler {
     }
 }
 
+/// Enables dropout for the lifetime of a training micro-batch and clears the
+/// process-wide flag when dropped, so an error path cannot leave dropout on.
+struct DropoutScope;
+
+impl DropoutScope {
+    fn new() -> Self {
+        t4_autograd::set_dropout_active(true);
+        DropoutScope
+    }
+}
+
+impl Drop for DropoutScope {
+    fn drop(&mut self) {
+        t4_autograd::set_dropout_active(false);
+    }
+}
+
 /// Run the eval set and return the token-weighted mean loss.
 pub fn evaluate(model: &CausalLM, batches: &[TrainingBatch], ignore_index: i64) -> Result<f64> {
     if batches.is_empty() {
@@ -1787,6 +1807,38 @@ fn save_lora_checkpoint_into<O: AdamLike>(
     Ok(())
 }
 
+/// The adapter tensor shapes cannot catch an alpha change: `A`/`B` shapes
+/// depend on the rank, while alpha only rescales the forward. Compare the
+/// saved `adapter_config.json` (when present) against the live injection so
+/// a resume never silently runs a different function. Legacy checkpoints
+/// without the config file still get the strict name/shape checks below.
+fn validate_adapter_config(model: &CausalLM, dir: &Path) -> Result<()> {
+    let path = dir.join(t4_models::ADAPTER_CONFIG_FILE);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let json = std::fs::read_to_string(&path)
+        .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+    let saved = t4_models::lora::LoraConfig::from_json(&json)?;
+    let current = t4_models::lora::lora_config(model).ok_or_else(|| {
+        Error::InvalidArgument("restore_lora_checkpoint: the model carries no adapters".into())
+    })?;
+    let mut saved_targets = saved.target_modules.clone();
+    let mut current_targets = current.target_modules.clone();
+    saved_targets.sort();
+    current_targets.sort();
+    let alpha_close = (saved.alpha - current.alpha).abs() <= 1e-9 * current.alpha.abs().max(1.0);
+    if saved.rank != current.rank || !alpha_close || saved_targets != current_targets {
+        return Err(Error::InvalidArgument(format!(
+            "checkpoint adapter config (rank {}, alpha {}, targets {:?}) does not match this \
+             model's injection (rank {}, alpha {}, targets {:?}) — enable_lora with the \
+             checkpoint's config before resuming",
+            saved.rank, saved.alpha, saved_targets, current.rank, current.alpha, current_targets
+        )));
+    }
+    Ok(())
+}
+
 /// Restore a LoRA-mode checkpoint written by [`save_lora_checkpoint`]
 /// into a model that **already carries the same injected adapters** (same
 /// rank/targets — `t4_models::lora::enable_lora` first): adapter `A`/`B`
@@ -1815,6 +1867,7 @@ pub fn restore_lora_checkpoint<O: AdamLike>(
                 .into(),
         ));
     }
+    validate_adapter_config(model, dir)?;
 
     let mut covered: HashSet<String> = HashSet::new();
     for (name, tensor) in &file.tensors {
@@ -1930,9 +1983,15 @@ pub fn restore_qlora_checkpoint<O: AdamLike>(
     let current = model.quant_config().expect("has_qlora checked above");
     if saved != current {
         return Err(Error::InvalidArgument(format!(
-            "checkpoint quantization ({:?}, groups {}) does not match this model's \
-             ({:?}, groups {}) — enable_qlora with the checkpoint's config",
-            saved.scheme, saved.group_size, current.scheme, current.group_size
+            "checkpoint quantization ({:?}, groups {}, double_quant {}) does not match this \
+             model's ({:?}, groups {}, double_quant {}) — enable_qlora with the checkpoint's \
+             config",
+            saved.scheme,
+            saved.group_size,
+            saved.double_quant,
+            current.scheme,
+            current.group_size,
+            current.double_quant
         )));
     }
     restore_lora_checkpoint(model, optimizer, dir)
@@ -2431,6 +2490,69 @@ mod tests {
         assert!(ckpt.join("optimizer.safetensors").exists());
         assert!(ckpt.join("trainer_state.json").exists());
         assert!(!ckpt.join("model.safetensors").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn lora_resume_rejects_adapter_config_mismatch() {
+        use t4_models::lora::{enable_lora, LoraConfig};
+
+        let dir = std::env::temp_dir().join(format!("t4_trainer_lora_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            target_modules: vec!["self_attn.q_proj".into()],
+            ..Default::default()
+        };
+        let mut m = t4_models::CausalLM::Llama(
+            LlamaCausalLM::new(&toy_config(64), 3, t4_core::DType::F64).unwrap(),
+        );
+        enable_lora(&mut m, &cfg).unwrap();
+        let train_cfg = TrainerConfig {
+            mode: TrainingMode::Lora,
+            epochs: 1,
+            batch_size: 2,
+            gradient_accumulation: 1,
+            learning_rate: 1e-2,
+            schedule: LrSchedule::Constant,
+            checkpoint_every_steps: Some(1),
+            ..Default::default()
+        };
+        Trainer::new(train_cfg)
+            .train(&m, &toy_batches(2, 2, 8, 64), Some(dir.to_str().unwrap()))
+            .unwrap();
+        let ckpt = latest_checkpoint(&dir).unwrap();
+
+        // Same rank, different alpha: every adapter tensor shape matches,
+        // so only adapter_config.json can catch the different function.
+        let mut wrong = t4_models::CausalLM::Llama(
+            LlamaCausalLM::new(&toy_config(64), 3, t4_core::DType::F64).unwrap(),
+        );
+        enable_lora(
+            &mut wrong,
+            &LoraConfig {
+                alpha: 16.0,
+                ..cfg.clone()
+            },
+        )
+        .unwrap();
+        let mut opt = AdamW::with_lr(1e-2);
+        let err = restore_lora_checkpoint(&wrong, &mut opt, &ckpt).unwrap_err();
+        assert!(
+            err.to_string().contains("adapter config"),
+            "expected an adapter-config mismatch, got: {err}"
+        );
+
+        // The matching injection restores.
+        let mut ok = t4_models::CausalLM::Llama(
+            LlamaCausalLM::new(&toy_config(64), 3, t4_core::DType::F64).unwrap(),
+        );
+        enable_lora(&mut ok, &cfg).unwrap();
+        let mut opt = AdamW::with_lr(1e-2);
+        restore_lora_checkpoint(&ok, &mut opt, &ckpt).unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -32,27 +32,27 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 license = "MIT"
 authors = ["T4 Contributors"]
 rust-version = "1.94"
 
 [workspace.dependencies]
-t4-core = { path = "crates/t4-core", version = "1.0.3" }
-t4-tensor = { path = "crates/t4-tensor", version = "1.0.3" }
-t4-autograd = { path = "crates/t4-autograd", version = "1.0.3" }
-t4-cuda = { path = "crates/t4-cuda", version = "1.0.3" }
-t4-kernels = { path = "crates/t4-kernels", version = "1.0.3" }
-t4-quant = { path = "crates/t4-quant", version = "1.0.3" }
-t4-optim = { path = "crates/t4-optim", version = "1.0.3" }
-t4-trainer = { path = "crates/t4-trainer", version = "1.0.3" }
-t4-models = { path = "crates/t4-models", version = "1.0.3" }
-t4-data = { path = "crates/t4-data", version = "1.0.3" }
-t4-distributed = { path = "crates/t4-distributed", version = "1.0.3" }
-t4-rl = { path = "crates/t4-rl", version = "1.0.3" }
-t4-export = { path = "crates/t4-export", version = "1.0.3" }
-t4-studio-api = { path = "crates/t4-studio-api", version = "1.0.3" }
+t4-core = { path = "crates/t4-core", version = "1.0.4" }
+t4-tensor = { path = "crates/t4-tensor", version = "1.0.4" }
+t4-autograd = { path = "crates/t4-autograd", version = "1.0.4" }
+t4-cuda = { path = "crates/t4-cuda", version = "1.0.4" }
+t4-kernels = { path = "crates/t4-kernels", version = "1.0.4" }
+t4-quant = { path = "crates/t4-quant", version = "1.0.4" }
+t4-optim = { path = "crates/t4-optim", version = "1.0.4" }
+t4-trainer = { path = "crates/t4-trainer", version = "1.0.4" }
+t4-models = { path = "crates/t4-models", version = "1.0.4" }
+t4-data = { path = "crates/t4-data", version = "1.0.4" }
+t4-distributed = { path = "crates/t4-distributed", version = "1.0.4" }
+t4-rl = { path = "crates/t4-rl", version = "1.0.4" }
+t4-export = { path = "crates/t4-export", version = "1.0.4" }
+t4-studio-api = { path = "crates/t4-studio-api", version = "1.0.4" }
 serde = { version = "1", features = ["derive"] }
 libloading = "0.8"
 # float_roundtrip: f64 JSON values must round-trip bit-exactly — the

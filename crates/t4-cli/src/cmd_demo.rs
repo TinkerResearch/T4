@@ -11,7 +11,8 @@ use t4_core::{Error, Result};
 use crate::flags::Flags;
 
 pub fn run(args: &[String]) -> Result<()> {
-    let flags = Flags::parse(args, &[]).map_err(Error::InvalidArgument)?;
+    let flags =
+        Flags::parse(args, "demo", &[], &["out", "records"]).map_err(Error::InvalidArgument)?;
     let out = PathBuf::from(flags.get("out").unwrap_or("t4-demo"));
     let records = flags
         .usize_or("records", 120)

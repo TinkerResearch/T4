@@ -177,9 +177,14 @@ impl CausalLM {
         }
     }
 
-    /// Convert every parameter to `dtype` (the compute dtype). The
-    /// loader brings weights up to F32; this is the door a `float16`
-    /// request uses. Refuses non-float dtypes.
+    /// Convert every parameter **and every injected LoRA adapter** to
+    /// `dtype` (the compute dtype). The loader brings weights up to F32;
+    /// this is the door a `float16` request uses. Refuses non-float dtypes.
+    ///
+    /// Host-side: `Tensor::to_dtype` refuses device storage, so call this
+    /// before [`CausalLM::to_device`]. A dtype change after adapters are
+    /// injected would otherwise leave `A`/`B` in the old dtype and every
+    /// adapter matmul would fail its dtype check.
     pub fn set_compute_dtype(&mut self, dtype: DType) -> Result<()> {
         if !dtype.is_float() {
             return Err(Error::UnsupportedDtype {
@@ -188,6 +193,12 @@ impl CausalLM {
             });
         }
         for (_, v) in self.named_parameters() {
+            if v.dtype() != dtype {
+                let t = v.data().to_dtype(dtype)?;
+                v.set_data(t)?;
+            }
+        }
+        for (_, v) in self.lora_parameters() {
             if v.dtype() != dtype {
                 let t = v.data().to_dtype(dtype)?;
                 v.set_data(t)?;
@@ -538,6 +549,24 @@ mod tests {
         let m = LlamaCausalLM::new(&toy_config(), 7, DType::F64).unwrap();
         let y = m.forward(&ids()).unwrap();
         assert_eq!(y.dims(), vec![2, 4, 64]);
+        assert!(y.data().to_f64s().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn compute_dtype_converts_injected_adapters_too() {
+        let mut m = CausalLM::Llama(LlamaCausalLM::new(&toy_config(), 3, DType::F32).unwrap());
+        crate::lora::enable_lora(&mut m, &crate::lora::LoraConfig::default()).unwrap();
+        m.set_compute_dtype(DType::F16).unwrap();
+        assert!(m
+            .named_parameters()
+            .iter()
+            .all(|(_, v)| v.dtype() == DType::F16));
+        assert!(m
+            .lora_parameters()
+            .iter()
+            .all(|(_, v)| v.dtype() == DType::F16));
+        let y = m.forward(&ids()).unwrap();
+        assert_eq!(y.dtype(), DType::F16);
         assert!(y.data().to_f64s().iter().all(|v| v.is_finite()));
     }
 
