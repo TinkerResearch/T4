@@ -174,6 +174,17 @@ and `notebooks/phase23_gpu_validation.ipynb` are the gate.
   (`CudaBuffer::sub`, `copy_from_device`), and the driver table gained
   `cuMemcpyDtoD`.
 
+### Fixed after the v1.0.4 tag
+
+- **The desktop bundles carry the release version**
+  (`crates/t4-studio/tauri.conf.json`). Tauri cannot read the
+  workspace-inherited `version.workspace = true`, so the bundle version is a
+  literal, and it still said `1.0.3`: the v1.0.4 release attached
+  `T4.Studio_1.0.3_*` bundles next to a 1.0.4 CLI and wheel. The literal is
+  now `1.0.4`, and `release_meta::tauri_bundle_version_matches_the_crate_version`
+  fails the build if it ever drifts from `CARGO_PKG_VERSION` again. Whether to
+  re-cut the tag or ship 1.0.5 is the maintainers' call.
+
 ## 1.0.3 (2026-12-09)
 
 The T4 Studio UI/UX release. The engine, Python API and CLI are preserved;

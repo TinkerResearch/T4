@@ -80,7 +80,7 @@ cd python
 maturin develop --release --features extension-module   # in a virtualenv
 # or build a wheel (the release artifact is built exactly this way):
 maturin build --release -i python3 --features extension-module
-# -> target/wheels/t4-1.0.3-cp38-abi3-*.whl
+# -> target/wheels/t4-1.0.4-cp38-abi3-*.whl
 ```
 
 The `extension-module` feature is the standard PyO3 packaging split:

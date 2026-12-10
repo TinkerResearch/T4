@@ -290,3 +290,26 @@ framework.
       notes
 
 Nothing was pushed and no GitHub release was created.
+
+---
+
+## Post-tag fix (2026-12-10, after the v1.0.4 release was published)
+
+Found while auditing the published release assets: `crates/t4-studio/tauri.conf.json`
+still declared `"version": "1.0.3"`, so the release attached
+`T4.Studio_1.0.3_amd64.AppImage`, `..._amd64.deb`, `..._x64.dmg` and
+`..._x64-setup.exe` next to the 1.0.4 CLI binaries and the 1.0.4 wheel. Tauri
+cannot read the workspace-inherited `version.workspace = true`, so this
+literal is the only place the desktop version lives and nothing tied it to
+`CARGO_PKG_VERSION`.
+
+Fixed by setting the literal to `1.0.4` and adding
+`release_meta::tauri_bundle_version_matches_the_crate_version` in
+`crates/t4-studio/src/lib.rs`, which fails the build when the two disagree
+(verified by flipping the literal back to `1.0.3`: the test fails with the
+explanatory message). The stale `t4-1.0.3-cp38-abi3` wheel name in
+`docs/src/installation.md` was corrected at the same time.
+
+Re-cutting the `v1.0.4` tag or shipping `v1.0.5` with correct bundle names is
+a maintainer decision; the engine, CLI, Python and checkpoint behaviour are
+unaffected.
