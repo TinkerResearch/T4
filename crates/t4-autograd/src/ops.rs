@@ -609,27 +609,15 @@ pub fn log_softmax(x: &Var) -> Result<Var> {
 pub fn log_sigmoid(x: &Var) -> Result<Var> {
     let x = x.clone();
     let xd = x.data().clone();
-    let dt = x.dtype();
     with_grad(
         || x.data().log_sigmoid(),
         x.requires_grad(),
         |_| History {
             parents: vec![x.clone()],
             backward: Box::new(move |g| {
-                // 1 − σ(x), computed without overflow (σ(x) = 1/(1+e^{-x})
-                // for x ≥ 0, e^{x}/(1+e^{x}) for x < 0).
-                let xv = xd.to_f64s();
-                let one_minus: Vec<f64> = xv
-                    .iter()
-                    .map(|&v| {
-                        if v >= 0.0 {
-                            1.0 / (1.0 + v.exp())
-                        } else {
-                            1.0 - (v.exp() / (1.0 + v.exp()))
-                        }
-                    })
-                    .collect();
-                let m = Tensor::from_f64s(one_minus, xd_shape(xd.dims()), dt)?;
+                // 1 − σ(x) = σ(−x); the unary path stays on the tensor's
+                // device (the old host-vector form built a CPU constant).
+                let m = xd.neg()?.sigmoid()?;
                 Ok(vec![Some(g.mul(&m)?)])
             }),
         },
@@ -800,6 +788,19 @@ pub fn narrow(x: &Var, dim: usize, start: usize, length: usize) -> Result<Var> {
                 let size = full_dims[dim];
                 let outer: usize = full_dims[..dim].iter().product();
                 let inner: usize = full_dims[dim + 1..].iter().product();
+                if g.is_cuda() {
+                    // Scatter each row of the window back to its home slot;
+                    // the destination rows are distinct, so the add is exact.
+                    let gv = g.to_contiguous()?.reshape(vec![outer * length, inner])?;
+                    let ids: Vec<i64> = (0..outer)
+                        .flat_map(|o| (0..length).map(move |k| (o * size + start + k) as i64))
+                        .collect();
+                    let backend = t4_tensor::device_backend()?;
+                    let buf =
+                        backend.scatter_add_rows(&gv.device_view()?, &ids, outer * size, inner)?;
+                    let full = Tensor::from_cuda(buf, Shape::new(vec![outer * size, inner])?)?;
+                    return Ok(vec![Some(full.reshape(full_dims.clone())?)]);
+                }
                 let gv = g.to_contiguous()?.to_f64s();
                 let mut out = vec![0.0f64; outer * size * inner];
                 for r in 0..outer {

@@ -16,6 +16,7 @@
 use std::path::PathBuf;
 
 use t4_autograd::nn as ann;
+use t4_autograd::ops as aops;
 use t4_autograd::Var;
 use t4_core::{DType, Device, Shape};
 use t4_models::lora::{enable_lora, LoraConfig};
@@ -765,4 +766,175 @@ fn gpu_matches_cpu_reference_for_forward_loss_grads_and_one_step() {
         worst_step < 2e-5,
         "parameter '{worst_step_name}' after one step differs from CPU by {worst_step}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 11. Regression: division preserves the operand device
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gpu_division_preserves_device_and_mismatch_still_errors() {
+    let dev = gpu_or_skip!();
+    let a_host = Tensor::rand(Shape::new(vec![2, 3]).unwrap(), DType::F32, 101).unwrap();
+    let b_host = Tensor::rand(Shape::new(vec![2, 3]).unwrap(), DType::F32, 102)
+        .unwrap()
+        .add_scalar(2.0)
+        .unwrap();
+    let a = a_host.to_device(dev).unwrap();
+    let b = b_host.to_device(dev).unwrap();
+
+    // CUDA tensor / scalar.
+    let q_gpu = a.div_scalar(2.5).unwrap();
+    assert_eq!(q_gpu.device(), dev);
+    let q_cpu = a_host.div_scalar(2.5).unwrap();
+    assert!(max_abs_diff(&q_gpu.to_f64s(), &q_cpu.to_f64s()) < 1e-6);
+
+    // Scalar / CUDA tensor (the scalar constant is allocated on the device).
+    let three = Tensor::full_on(dev, Shape::scalar(), DType::F32, 3.0).unwrap();
+    let r_gpu = three.div(&a).unwrap();
+    assert_eq!(r_gpu.device(), dev);
+    let three_cpu = Tensor::full(Shape::scalar(), DType::F32, 3.0).unwrap();
+    let r_cpu = three_cpu.div(&a_host).unwrap();
+    assert!(max_abs_diff(&r_gpu.to_f64s(), &r_cpu.to_f64s()) < 1e-6);
+
+    // CUDA tensor / CUDA tensor.
+    let d_gpu = a.div(&b).unwrap();
+    assert_eq!(d_gpu.device(), dev);
+    let d_cpu = a_host.div(&b_host).unwrap();
+    assert!(max_abs_diff(&d_gpu.to_f64s(), &d_cpu.to_f64s()) < 1e-6);
+
+    // A genuinely mixed pair is still rejected explicitly, never moved.
+    let err = a_host.div(&a).unwrap_err().to_string();
+    assert!(
+        err.contains("different devices"),
+        "expected an explicit device-mismatch error, got: {err}"
+    );
+}
+
+#[test]
+fn gpu_division_forward_and_backward_stay_on_device() {
+    let dev = gpu_or_skip!();
+    let a_host = Tensor::rand(Shape::new(vec![2, 3]).unwrap(), DType::F32, 111).unwrap();
+    let b_host = Tensor::rand(Shape::new(vec![2, 3]).unwrap(), DType::F32, 112)
+        .unwrap()
+        .add_scalar(2.0)
+        .unwrap();
+
+    let a = Var::from_tensor(a_host.to_device(dev).unwrap(), true);
+    let b = Var::from_tensor(b_host.to_device(dev).unwrap(), true);
+    let y = aops::div(&a, &b).unwrap();
+    assert_eq!(y.data().device(), dev);
+    let loss = aops::sum_all(&y).unwrap();
+    loss.backward().unwrap();
+
+    let ga = a.grad().unwrap();
+    let gb = b.grad().unwrap();
+    assert_eq!(
+        ga.device(),
+        dev,
+        "gradient of the numerator left the device"
+    );
+    assert_eq!(
+        gb.device(),
+        dev,
+        "gradient of the denominator left the device"
+    );
+    let (av, bv) = (a_host.to_f64s(), b_host.to_f64s());
+    let ga_want: Vec<f64> = bv.iter().map(|v| 1.0 / v).collect();
+    let gb_want: Vec<f64> = av
+        .iter()
+        .zip(bv.iter())
+        .map(|(x, y)| -x / (y * y))
+        .collect();
+    assert!(max_abs_diff(&ga.to_f64s(), &ga_want) < 1e-6);
+    assert!(max_abs_diff(&gb.to_f64s(), &gb_want) < 1e-6);
+
+    // Scalar division backward: d(x / v)/dx = 1 / v, still on the device.
+    let c = Var::from_tensor(a_host.to_device(dev).unwrap(), true);
+    let z = aops::div_scalar(&c, 4.0).unwrap();
+    aops::sum_all(&z).unwrap().backward().unwrap();
+    let gc = c.grad().unwrap();
+    assert_eq!(gc.device(), dev);
+    assert!(gc.to_f64s().iter().all(|v| (v - 0.25).abs() < 1e-6));
+}
+
+// ---------------------------------------------------------------------------
+// 12. Regression: normalization constants and autograd closure tensors
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gpu_normalization_constants_and_backward_stay_on_device() {
+    let dev = gpu_or_skip!();
+    let x_host = Tensor::rand(Shape::new(vec![2, 4]).unwrap(), DType::F32, 121).unwrap();
+    let w_host = Tensor::rand(Shape::new(vec![4]).unwrap(), DType::F32, 122)
+        .unwrap()
+        .add_scalar(1.5)
+        .unwrap();
+    let b_host = Tensor::rand(Shape::new(vec![4]).unwrap(), DType::F32, 123).unwrap();
+
+    let x = x_host.to_device(dev).unwrap();
+    let w = w_host.to_device(dev).unwrap();
+    let b = b_host.to_device(dev).unwrap();
+
+    // Tensor-level forward: this is the path that used to build a CPU
+    // `ones` tensor and divide it by a CUDA denominator.
+    let y = x.rms_norm(&w, 1e-6).unwrap();
+    assert_eq!(y.device(), dev, "rms_norm output left the device");
+    let y_cpu = x_host.rms_norm(&w_host, 1e-6).unwrap();
+    assert!(max_abs_diff(&y.to_f64s(), &y_cpu.to_f64s()) < 1e-5);
+
+    let ln = x.layer_norm(&w, &b, 1e-5).unwrap();
+    assert_eq!(ln.device(), dev, "layer_norm output left the device");
+    let ln_cpu = x_host.layer_norm(&w_host, &b_host, 1e-5).unwrap();
+    assert!(max_abs_diff(&ln.to_f64s(), &ln_cpu.to_f64s()) < 1e-5);
+
+    // Autograd: the backward closure creates its `ones` / scalar constants
+    // from the gradient's device, so both gradients must stay resident.
+    let xv = Var::from_tensor(x, true);
+    let wv = Var::from_tensor(w, true);
+    let bv = Var::from_tensor(b, true);
+    let out = aops::add(
+        &ann::rms_norm(&xv, &wv, 1e-6).unwrap(),
+        &ann::layer_norm(&xv, &wv, &bv, 1e-5).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out.data().device(), dev);
+    aops::sum_all(&out).unwrap().backward().unwrap();
+
+    for (name, g) in [
+        ("rms_norm dx", xv.grad().unwrap()),
+        ("rms_norm dw", wv.grad().unwrap()),
+        ("layer_norm db", bv.grad().unwrap()),
+    ] {
+        assert_eq!(g.device(), dev, "{name} left the device");
+        assert!(
+            g.to_f64s().iter().all(|v| v.is_finite()),
+            "{name} is not finite"
+        );
+    }
+}
+
+#[test]
+fn gpu_narrow_backward_scatters_on_device() {
+    let dev = gpu_or_skip!();
+    let x_host = Tensor::rand(Shape::new(vec![2, 5, 3]).unwrap(), DType::F32, 131).unwrap();
+    let x = Var::from_tensor(x_host.to_device(dev).unwrap(), true);
+
+    let window = aops::narrow(&x, 1, 1, 3).unwrap();
+    assert_eq!(window.data().device(), dev);
+    aops::sum_all(&window).unwrap().backward().unwrap();
+
+    let g = x.grad().unwrap();
+    assert_eq!(g.device(), dev, "narrow backward gradient left the device");
+    let want: Vec<f64> = (0..2 * 5 * 3)
+        .map(|i| {
+            let step = (i / 3) % 5;
+            if (1..4).contains(&step) {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    assert!(max_abs_diff(&g.to_f64s(), &want) < 1e-9);
 }
