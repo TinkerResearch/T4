@@ -121,7 +121,7 @@ impl Tensor {
         // r = 1 / sqrt(mean(x^2) + eps), shape [..., 1] (broadcast-ready).
         let ms = self.mul(self)?.mean_axis(rank - 1, true)?;
         let denom = ms.add_scalar(eps)?.sqrt()?;
-        let ones = Tensor::ones(denom.shape().clone(), self.dtype())?;
+        let ones = Tensor::ones_on(denom.device(), denom.shape().clone(), self.dtype())?;
         let r = ones.div(&denom)?;
         let normalized = self.mul(&r)?; // [..., D] * [..., 1]
         normalized.mul(weight) // [..., D] * [D]
@@ -178,7 +178,7 @@ impl Tensor {
         let xhat = self.sub(&mu)?;
         let var = xhat.mul(&xhat)?.mean_axis(rank - 1, true)?;
         let denom = var.add_scalar(eps)?.sqrt()?;
-        let ones = Tensor::ones(denom.shape().clone(), self.dtype())?;
+        let ones = Tensor::ones_on(denom.device(), denom.shape().clone(), self.dtype())?;
         let r = ones.div(&denom)?;
         let normalized = xhat.mul(&r)?;
         let scaled = normalized.mul(weight)?;
