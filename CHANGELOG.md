@@ -1,3 +1,114 @@
+## 1.0.4 (2026-12-10)
+
+The hardening release. No architecture changes, no new training features:
+the v1.0.3 engine, CLI surface, Python API and checkpoint formats are
+preserved. This release fixes the correctness and usability defects found
+in a full audit of the CPU path, the checkpoint path and the packaging,
+and adds the regression tests that pin each one.
+
+**GPU status:** the maintainers' Tesla T4 (sm_75) run of v1.0.3 passed
+34/34 suites plus the Phase 23 end-to-end report. This release's build
+environment has **no NVIDIA GPU**, so the CUDA suites were not re-executed
+here; `scripts/v104_colab_validation.sh` runs every CPU gate and then
+`scripts/phase23_colab.sh` on the T4. Nothing in this release touches the
+CUDA kernels, the device backend or the launch configuration.
+
+### Fixed
+
+- **CLI flag parsing is strict** (`crates/t4-cli/src/flags.rs`). An unknown
+  flag used to be treated as a value flag: `--assistant-only` (the real
+  name is `--assistant-only-loss`) consumed `--epochs` as its value and the
+  run continued with three epochs and no assistant-only masking — a silent
+  misconfiguration. Unknown flags, a value flag with no value (or followed
+  by another `--flag`), `--bool=true`, and stray positional arguments are
+  now hard errors that name the flag and point at `t4 <command> --help`.
+  Every subcommand declares its exact flag set, and `t4 <command> --help`
+  prints the usage instead of failing.
+- **`Flags::req` error text** no longer renders as `see t4  --help`.
+- **`CausalLM::set_compute_dtype` converts injected adapters too**
+  (`t4-models`). Requesting `float16` after `enable_lora` left `A`/`B` in
+  F32, so every adapter matmul failed its dtype check. Adapters now follow
+  the base, with a regression test.
+- **`compact_quantized_base` is idempotent and keeps double-quant metadata**
+  (`t4-models::qlora`). Folding the DQ halves into the payload scales was
+  unconditional, so a second compaction — or a compact → expand → compact
+  round trip — multiplied the scales twice and decoded the base to the
+  wrong weights. The fold now happens once per block
+  (`qlora_dq_folded`), `quant_config()` still reports `double_quant: true`,
+  and `quantized_weights_dq()` omits already-folded blocks.
+- **`save_lora_adapter` writes the live adapter configuration**
+  (`t4-models::lora`): rank from `A`, alpha from `scale * rank`, the real
+  target list and the real dropout, via the new `lora_config()`. The old
+  summary assumed the first block carries adapters and hard-coded
+  `dropout: 0.0`.
+- **Resume validates `adapter_config.json`** (`t4-trainer`). Adapter
+  shapes cannot catch an alpha change (alpha only rescales the forward), so
+  a resume with the same rank but a different alpha used to continue
+  silently on a different function. Rank, alpha and targets are now
+  compared, and the quantization mismatch error reports `double_quant`.
+- **Python `resume_from_checkpoint` refuses a stale directory**
+  (`t4-python`). The trainer always resumes the newest valid
+  `checkpoint-<step>` under the run directory, so passing an older one
+  resumed a different step than requested. The call now fails and names the
+  directory that would be used.
+- **Python packaging builds as documented** (`python/pyproject.toml`).
+  `maturin build --release` failed maturin's manylinux audit ("Your library
+  links libpython") because the `extension-module` feature was only ever
+  passed on the command line; it is now declared in `[tool.maturin]`, so
+  the README, CONTRIBUTING and installation commands work verbatim.
+  `cargo test -p t4-python` still links Python normally.
+- **Python `enable_qlora(dropout=...)`** exposes the adapter dropout that
+  the QLoRA injection already supported (and validates it like
+  `enable_lora`).
+- **`Tensor::allclose` / `broadcast_allclose` treat NaN as a mismatch**
+  (`t4-tensor`). `NaN - y` is NaN and `NaN > tol` is false, so NaN compared
+  "close" to any value. NumPy's default (`equal_nan=False`) is the
+  reference; infinities still compare exactly.
+- **`blocked_gemm` propagates non-finite products** (`t4-tensor::matmul`).
+  The `if av == 0 { continue }` fast path skipped `0 * NaN` and
+  `0 * Inf`, so a zero weight row could hide a non-finite activation and
+  disagree with the naive reference and the CUDA kernels.
+- **`concat` refuses CUDA inputs** (`t4-tensor::ops`) instead of silently
+  downloading them and returning a host tensor inside a device graph. The
+  op is a host-side reference path (rope and VLM are the only callers and
+  both are CPU paths); the error says to move the inputs to the host first.
+- **The fused host-reference primitives refuse device inputs**
+  (`t4-autograd::nn`: `flash_attention`, `swiglu_fused`,
+  `rmsnorm_residual`, `lora_linear_fused`). They call the host math in
+  `t4_tensor::nn`, so a CUDA tensor used to produce a host result inside a
+  device graph. They now return `UnsupportedDevice`; the model's device
+  path composes device-aware primitives (`rms_norm`, `rope`, `attention`,
+  `softmax`, `swiglu`) and is unchanged.
+- **Training cannot leave dropout enabled on an error path**
+  (`t4-trainer`). A failed micro-batch returned with the process-wide
+  dropout flag still set; a `DropoutScope` guard now clears it on every
+  exit, including `?`.
+- **Demo chat template** (`t4_models::demo`) no longer pads role prefixes
+  with runs of spaces.
+
+### Added
+
+- `scripts/v104_colab_validation.sh`: one command that runs the CPU gates
+  (fmt, check, the full test suite), the CLI end-to-end gates (demo → LoRA →
+  QLoRA + double quant → checkpoint resume → GGUF export, plus the strict
+  flag refusal), the Python gates (wheel build, install, four binding
+  suites) and, when a GPU is present, `scripts/phase23_colab.sh`. It writes
+  `v104_validation_report.json` with per-gate status and exits non-zero on
+  any failure. `T4_REQUIRE_GPU=1` turns the GPU skip into a failure.
+- `LoraConfig`-equivalent introspection: `t4_models::lora::lora_config()`.
+- `TransformerBlock`/`GptBlock::qlora_dq_folded`.
+- Regression tests: strict flag parsing (6), CLI unknown-flag refusal,
+  compute-dtype adapters, compact idempotence + DQ metadata, adapter-config
+  mismatch on resume, NaN `allclose`, non-finite `blocked_gemm` products,
+  CUDA `concat` refusal.
+
+### Changed
+
+- Workspace, Python package and `t4.__version__` are **1.0.4**.
+- `docs/src/cli.md`, `docs/src/python-api.md`, `docs/src/training.md` and
+  the troubleshooting guide document the strict flags, the accepted
+  `Trainer` config keys and the resume validation rules.
+
 ## Unreleased — Phase 23 (end-to-end GPU training)
 
 Device-resident training: tensors can now live on CUDA, and the model,

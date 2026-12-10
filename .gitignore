@@ -30,3 +30,6 @@ crates/t4-studio/gen/
 
 # Phase 23 GPU validation report (scripts/phase23_colab.sh default output)
 phase23_gpu_report.json
+
+# v1.0.4 end-to-end validation report (scripts/v104_colab_validation.sh default output)
+v104_validation_report.json

@@ -683,6 +683,13 @@ impl Tensor {
         let a = self.to_f64s();
         let b = other.to_f64s();
         for (x, y) in a.iter().zip(b.iter()) {
+            // `NaN - y` is NaN and `NaN > tol` is false, so the plain
+            // comparison below would call NaN "close" to anything. NumPy's
+            // default (`equal_nan=False`) is the reference: any NaN is a
+            // mismatch; infinities compare exactly as usual.
+            if x.is_nan() || y.is_nan() {
+                return Ok(false);
+            }
             if (x - y).abs() > atol + rtol * y.abs() {
                 return Ok(false);
             }
@@ -711,6 +718,9 @@ impl Tensor {
                 .sum::<usize>();
             let x = a.storage.get_f64(ia);
             let y = b.storage.get_f64(ib);
+            if x.is_nan() || y.is_nan() {
+                return Ok(false);
+            }
             if (x - y).abs() > atol + rtol * y.abs() {
                 return Ok(false);
             }
@@ -906,6 +916,16 @@ mod tests {
         let d = f32_vec(vec![3.0, 2.0, 1.0]);
         assert!(a.broadcast_allclose(&b, 1e-3, 1e-4).unwrap());
         assert!(!a.broadcast_allclose(&d, 0.1, 0.1).unwrap());
+
+        // NaN is never close (NumPy's equal_nan=False); infinities match
+        // themselves and differ from finite values.
+        let nan = f32_vec(vec![f32::NAN, 2.0, 3.0]);
+        assert!(!nan.allclose(&nan, 1.0, 1.0).unwrap());
+        assert!(!a.allclose(&nan, 1.0, 1.0).unwrap());
+        assert!(!a.broadcast_allclose(&nan, 1.0, 1.0).unwrap());
+        let inf = f32_vec(vec![f32::INFINITY, 2.0, 3.0]);
+        assert!(inf.allclose(&inf, 1e-3, 1e-3).unwrap());
+        assert!(!inf.allclose(&a, 1e-3, 1e-3).unwrap());
     }
 
     #[test]

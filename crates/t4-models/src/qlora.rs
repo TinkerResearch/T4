@@ -169,6 +169,9 @@ trait BlockQuant {
     fn dq_list(&self) -> &[(String, t4_quant::DqScales)];
     fn push_quant_dq(&mut self, target: String, dq: t4_quant::DqScales);
     fn set_payload_only(&mut self);
+    fn is_payload_only(&self) -> bool;
+    fn is_dq_folded(&self) -> bool;
+    fn set_dq_folded(&mut self);
 }
 
 impl BlockQuant for TransformerBlock {
@@ -190,6 +193,15 @@ impl BlockQuant for TransformerBlock {
     fn set_payload_only(&mut self) {
         self.qlora_payload_only = true;
     }
+    fn is_payload_only(&self) -> bool {
+        self.qlora_payload_only
+    }
+    fn is_dq_folded(&self) -> bool {
+        self.qlora_dq_folded
+    }
+    fn set_dq_folded(&mut self) {
+        self.qlora_dq_folded = true;
+    }
 }
 
 impl BlockQuant for GptBlock {
@@ -210,6 +222,15 @@ impl BlockQuant for GptBlock {
     }
     fn set_payload_only(&mut self) {
         self.qlora_payload_only = true;
+    }
+    fn is_payload_only(&self) -> bool {
+        self.qlora_payload_only
+    }
+    fn is_dq_folded(&self) -> bool {
+        self.qlora_dq_folded
+    }
+    fn set_dq_folded(&mut self) {
+        self.qlora_dq_folded = true;
     }
 }
 
@@ -343,11 +364,20 @@ impl CausalLM {
     /// double quantization, `(full path, payload, DqScales)`; entries
     /// without DQ are omitted. Empty when QLoRA is not enabled or ran
     /// without double quantization.
+    ///
+    /// After [`compact_quantized_base`] the halves are already folded into
+    /// the payload's group scales (`payload.scales` is the effective
+    /// product), so those blocks are omitted: re-applying `dq` would double
+    /// the scale. [`CausalLM::quant_config`] still reports
+    /// `double_quant: true`.
     pub fn quantized_weights_dq(&self) -> Vec<(String, Quantized4, t4_quant::DqScales)> {
         let mut out = Vec::new();
         match self {
             CausalLM::Llama(m) => {
                 for (i, blk) in m.blocks.iter().enumerate() {
+                    if blk.qlora_dq_folded {
+                        continue;
+                    }
                     for (target, q) in blk.quant_list() {
                         if let Some((_, dq)) = blk.qlora_dq.iter().find(|(t, _)| t == target) {
                             out.push((format!("model.layers.{i}.{target}"), q.clone(), dq.clone()));
@@ -357,6 +387,9 @@ impl CausalLM {
             }
             CausalLM::Gpt(m) => {
                 for (i, blk) in m.blocks.iter().enumerate() {
+                    if blk.qlora_dq_folded {
+                        continue;
+                    }
                     for (target, q) in blk.quant_list() {
                         if let Some((_, dq)) = blk.qlora_dq.iter().find(|(t, _)| t == target) {
                             out.push((
@@ -521,18 +554,26 @@ fn compact_block<B: crate::lora::BlockLora + BlockQuant>(
     block: &mut B,
     count: &mut usize,
 ) -> Result<()> {
+    // Idempotent: the DQ halves are folded into the payload's group scales
+    // exactly once. Folding them again would multiply the scales twice and
+    // decode the base to the wrong weights. `qlora_dq` is kept (not cleared)
+    // so `quant_config()` still reports `double_quant`.
+    if block.is_payload_only() {
+        return Ok(());
+    }
     let dq: Vec<(String, t4_quant::DqScales)> = block.dq_list().to_vec();
     let targets: Vec<String> = block.quant_list().iter().map(|(t, _)| t.clone()).collect();
-    for target in targets {
-        if let Some((_, scales)) = dq.iter().find(|(t, _)| *t == target) {
-            if let Some((_, q)) = block
-                .quant_list_mut()
-                .iter_mut()
-                .find(|(t, _)| *t == target)
-            {
-                q.scales = dq_effective_scales(scales)?;
+    if !block.is_dq_folded() {
+        for target in &targets {
+            if let Some((_, scales)) = dq.iter().find(|(t, _)| t == target) {
+                if let Some((_, q)) = block.quant_list_mut().iter_mut().find(|(t, _)| t == target) {
+                    q.scales = dq_effective_scales(scales)?;
+                }
             }
         }
+        block.set_dq_folded();
+    }
+    for target in targets {
         let w = block
             .lora_weight(&target)
             .ok_or_else(|| {
@@ -560,7 +601,10 @@ fn compact_block<B: crate::lora::BlockLora + BlockQuant>(
 /// what keeps a 4-bit base from silently occupying a full-precision copy
 /// during training.
 ///
-/// Returns the number of base weights compacted. Call
+/// Returns the number of base weights compacted in this call (0 when the
+/// model was already compacted). Idempotent: double-quantized scales are
+/// folded into the payloads exactly once, so calling it twice — or after an
+/// [`expand_quantized_base`] — never changes the quantized values. Call
 /// [`expand_quantized_base`] before exporting/merging or running any code
 /// path that reads the dense weight data.
 pub fn compact_quantized_base(model: &mut CausalLM) -> Result<usize> {
@@ -1328,6 +1372,44 @@ mod tests {
             with_dq < without_dq,
             "DQ packed bytes {with_dq} did not shrink vs {without_dq}"
         );
+    }
+
+    fn payload_signature(model: &CausalLM) -> Vec<(String, Vec<f64>, Vec<f64>)> {
+        model
+            .quantized_weights()
+            .into_iter()
+            .map(|(n, q)| {
+                (
+                    n,
+                    q.scales.to_f64s(),
+                    dequantize_4bit(&q).unwrap().to_f64s(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compact_is_idempotent_and_keeps_double_quant_metadata() {
+        let mut m = CausalLM::Llama(LlamaCausalLM::new(&llama_config(), 7, DType::F64).unwrap());
+        enable_qlora(&mut m, &qlora_config_dq(FourBitScheme::Nf4, 8)).unwrap();
+        assert!(m.quant_config().unwrap().double_quant);
+
+        assert_eq!(compact_quantized_base(&mut m).unwrap(), 2 * 7);
+        let once = payload_signature(&m);
+        // The DQ flag survives compaction: the halves are folded into the
+        // payload scales, not discarded.
+        assert!(m.quant_config().unwrap().double_quant);
+
+        // A second compaction is a no-op (folding again would double the
+        // scale and change the decoded weights).
+        assert_eq!(compact_quantized_base(&mut m).unwrap(), 0);
+        assert_eq!(once, payload_signature(&m));
+
+        // expand → compact must not re-fold either.
+        expand_quantized_base(&mut m).unwrap();
+        compact_quantized_base(&mut m).unwrap();
+        assert_eq!(once, payload_signature(&m));
+        assert!(m.quant_config().unwrap().double_quant);
     }
 
     #[test]

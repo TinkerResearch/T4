@@ -3891,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "t4-autograd"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "t4-core",
  "t4-quant",
@@ -3900,7 +3900,7 @@ dependencies = [
 
 [[package]]
 name = "t4-bench"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "t4-autograd",
  "t4-core",
@@ -3912,7 +3912,7 @@ dependencies = [
 
 [[package]]
 name = "t4-cli"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "serde_json",
  "t4-autograd",
@@ -3929,14 +3929,14 @@ dependencies = [
 
 [[package]]
 name = "t4-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "t4-cuda"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "libloading 0.8.9",
  "t4-core",
@@ -3945,7 +3945,7 @@ dependencies = [
 
 [[package]]
 name = "t4-data"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "serde_json",
  "t4-core",
@@ -3955,7 +3955,7 @@ dependencies = [
 
 [[package]]
 name = "t4-distributed"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -3967,7 +3967,7 @@ dependencies = [
 
 [[package]]
 name = "t4-examples"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "serde_json",
  "t4-autograd",
@@ -3987,7 +3987,7 @@ dependencies = [
 
 [[package]]
 name = "t4-export"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "serde_json",
  "t4-core",
@@ -3996,7 +3996,7 @@ dependencies = [
 
 [[package]]
 name = "t4-kernels"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "t4-core",
  "t4-cuda",
@@ -4005,7 +4005,7 @@ dependencies = [
 
 [[package]]
 name = "t4-memory"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "t4-core",
  "t4-cuda",
@@ -4013,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "t4-models"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -4027,7 +4027,7 @@ dependencies = [
 
 [[package]]
 name = "t4-optim"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "t4-autograd",
  "t4-core",
@@ -4036,7 +4036,7 @@ dependencies = [
 
 [[package]]
 name = "t4-python"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "pyo3",
  "t4-autograd",
@@ -4054,7 +4054,7 @@ dependencies = [
 
 [[package]]
 name = "t4-quant"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "serde",
  "t4-core",
@@ -4063,7 +4063,7 @@ dependencies = [
 
 [[package]]
 name = "t4-rl"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -4077,7 +4077,7 @@ dependencies = [
 
 [[package]]
 name = "t4-studio"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "libloading 0.8.9",
  "serde",
@@ -4097,14 +4097,14 @@ dependencies = [
 
 [[package]]
 name = "t4-studio-api"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "t4-studio-ui"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "console_error_panic_hook",
  "futures",
@@ -4122,14 +4122,14 @@ dependencies = [
 
 [[package]]
 name = "t4-tensor"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "t4-core",
 ]
 
 [[package]]
 name = "t4-testsuite"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "serde_json",
  "t4-autograd",
@@ -4149,7 +4149,7 @@ dependencies = [
 
 [[package]]
 name = "t4-trainer"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "serde",
  "serde_json",

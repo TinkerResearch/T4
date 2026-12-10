@@ -12,10 +12,18 @@ lower level is never presented as a higher one:
 5. **End-to-end training validated** — a real pretrained model was
    fine-tuned and its adapter reloaded.
 
-**v1.0.3 environment:** Linux x86_64, 2 vCPU, no NVIDIA driver, no GPU,
-no CUDA toolkit, Rust 1.94, Python 3.12. Therefore every GPU row is at
-**CUDA compiled at best**, and "CUDA compiled" itself was not verified
-here because `nvcc` was unavailable. No row claims level 4 or 5 on GPU.
+**v1.0.4 environment:** Linux x86_64, no NVIDIA driver, no GPU, no CUDA
+toolkit, Rust 1.94, Python 3.13. Therefore every GPU row is at **CUDA
+compiled at best**, and "CUDA compiled" itself was not verified here
+because `nvcc` was unavailable. No row claims level 4 or 5 on GPU.
+
+**Maintainer-reported T4 run (v1.0.3):** a Tesla T4 (sm_75, ~15 GiB,
+CUDA 13.0) executed the CUDA validation suite, the GPU smoke test and
+phases 3, 6, 7, 8 and 23 — 34/34 tests plus the Phase 23 end-to-end
+report, with the memory-cleanup check balanced (11,218 allocations and
+11,218 frees, zero accounting errors). That result was **not** reproduced
+in the v1.0.4 build environment; re-run
+`scripts/v104_colab_validation.sh` on the T4 to re-establish it.
 
 ## Platforms
 

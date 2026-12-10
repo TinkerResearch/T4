@@ -59,18 +59,29 @@ generate:
     --max-new-tokens N  (default 16)
 
 train:
-    --data FILE.jsonl   Dataset with {\"text\": ...} records (required).
+    --data FILE.jsonl   Dataset: {\"text\": ...} or {\"messages\": [...]} (required).
     --mode MODE         full | lora | qlora            (default lora)
     --epochs N          (default 3)
     --batch-size N      (default 2)
     --grad-accum N      (default 4)
     --lr F              (default 2e-4)
+    --schedule NAME     constant | linear | cosine    (default linear)
+    --seed N            Data-order seed               (default 42)
     --seq-len N         Token blocks packed per sequence (default 64).
+    --max-seq-length N  Conversation truncation length (default: --seq-len)
+    --optimizer NAME    adamw | adamw8bit              (default adamw)
     --lora-rank N       (default 8)   --lora-alpha F   (default 16.0)
     --lora-seed N       (default 7)
-    --qlora-group N     (default 64)  --qlora-scheme nf4|int4 (default nf4)
+    --qlora-scheme nf4|int4 (default nf4)  --qlora-group N (default 64)
     --qlora-dq          Double-quantize the scales (QLoRA DQ).
-    --optimizer NAME    adamw | adamw8bit              (default adamw)
+    --quantization nf4|int4  Quantize the base first (checkpoints use QLoRA mode).
+    --precision DTYPE   f32 | f16 | bf16 | f64 (host-side, before any CUDA move).
+    --assistant-only-loss  Train only on assistant turns of conversations.
+    --packing           Pack conversations into full --max-seq-length blocks.
+    --gradient-checkpointing  Recompute sublayers in backward (lower memory).
+    --eval-data FILE    Held-out JSONL for eval loss.
+    --eval-steps N      Evaluate every N optimizer steps.
+    --save-total-limit N  Keep only the N newest checkpoints.
     --out DIR           Checkpoints + adapter directory (default ./t4-output)
     --export FORMAT     After training, merge and export: gguf | safetensors.
 
@@ -93,8 +104,12 @@ fn main() -> ExitCode {
         return ExitCode::from(0);
     }
     let first = args[0].as_str();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return ExitCode::from(0);
+    }
     let result: Result<()> = match first {
-        "--help" | "-h" | "help" => {
+        "help" => {
             print!("{USAGE}");
             return ExitCode::from(0);
         }

@@ -6,7 +6,13 @@ use t4_tensor::Tensor;
 use crate::flags::Flags;
 
 pub fn run(args: &[String]) -> Result<()> {
-    let flags = Flags::parse(args, &[]).map_err(t4_core::Error::InvalidArgument)?;
+    let flags = Flags::parse(
+        args,
+        "generate",
+        &[],
+        &["model", "text", "ids", "max-new-tokens"],
+    )
+    .map_err(t4_core::Error::InvalidArgument)?;
     let model_dir = flags
         .req("model")
         .map_err(t4_core::Error::InvalidArgument)?;

@@ -310,6 +310,15 @@ pub fn concat(tensors: &[&Tensor], axis: usize) -> Result<Tensor> {
             }
         }
     }
+    // Concatenation is a host-side reference path (it materializes through
+    // f64). Refuse a device input instead of silently downloading it and
+    // returning a CPU tensor from a CUDA graph.
+    if let Some(t) = tensors.iter().find(|t| t.is_cuda()) {
+        return Err(Error::UnsupportedDevice {
+            device: t.device(),
+            context: "concat is a CPU reference op; move the inputs to the host first".into(),
+        });
+    }
     let total: usize = tensors.iter().map(|t| t.dims()[axis]).sum();
     let mut out_dims = dims0.clone();
     out_dims[axis] = total;

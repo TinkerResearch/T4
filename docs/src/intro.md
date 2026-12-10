@@ -11,9 +11,12 @@ which are the source of truth for what works.
 Build the book: `cargo install mdbook && mdbook serve docs/` (or
 `mdbook build docs/`).
 
-Current milestone: **v1.0.3** — the full training engine (tensor,
+Current milestone: **v1.0.4** — the full training engine (tensor,
 autograd, CUDA, LoRA/QLoRA, export, RL, VLM), the Python bindings, the
 `t4` CLI, and **T4 Studio**, a native desktop app for Windows, macOS and
-Linux. v1.0.3 is the Studio UI/UX release: a design-token system, grouped
-shell, dense engineering tables, contextual inspectors and an event-fed
-training monitor.
+Linux. v1.0.4 is the hardening release: strict CLI flag parsing, adapters
+that follow `set_compute_dtype`, idempotent QLoRA compaction that keeps its
+double-quant metadata, adapter-config validation on resume, NaN-safe
+`allclose`, non-finite-safe `blocked_gemm`, and a maturin configuration
+that makes the documented wheel build work. No architecture, API or
+checkpoint-format change.

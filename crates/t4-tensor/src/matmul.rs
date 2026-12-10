@@ -18,7 +18,6 @@ use crate::tensor::Tensor;
 trait Arith: Copy + Default {
     fn mul(self, o: Self) -> Self;
     fn add(self, o: Self) -> Self;
-    fn is_zero(self) -> bool;
 }
 
 impl Arith for f32 {
@@ -28,9 +27,6 @@ impl Arith for f32 {
     fn add(self, o: f32) -> f32 {
         self + o
     }
-    fn is_zero(self) -> bool {
-        self == 0.0
-    }
 }
 
 impl Arith for f64 {
@@ -39,9 +35,6 @@ impl Arith for f64 {
     }
     fn add(self, o: f64) -> f64 {
         self + o
-    }
-    fn is_zero(self) -> bool {
-        self == 0.0
     }
 }
 
@@ -59,10 +52,11 @@ fn blocked_gemm<T: Arith>(a: &[T], b: &[T], m: usize, k: usize, n: usize) -> Vec
                 let jm = (j0 + T_BLOCK).min(n);
                 for i in i0..im {
                     for kk in k0..km {
+                        // No zero fast-skip: `0 * NaN` must still poison the
+                        // accumulator (the naive reference and every other
+                        // backend propagate it), and a zero-weight row must
+                        // not hide a non-finite activation.
                         let av = a[i * k + kk];
-                        if av.is_zero() {
-                            continue;
-                        }
                         let b_row = &b[kk * n..(kk + 1) * n];
                         let c_row = &mut c[i * n..(i + 1) * n];
                         for j in j0..jm {
@@ -316,6 +310,19 @@ mod tests {
                 n
             );
         }
+    }
+
+    #[test]
+    fn blocked_gemm_propagates_non_finite_products() {
+        // A zero left operand must not hide a NaN/Inf right operand: the
+        // accumulator has to see `0 * NaN = NaN` and `0 * Inf = NaN`.
+        let a = t2(vec![1.0, 0.0], vec![1, 2]);
+        let b = t2(vec![1.0, f32::NAN, f32::INFINITY, 1.0], vec![2, 2]);
+        let c = a.matmul(&b).unwrap();
+        let vals = c.to_f64s();
+        assert!(vals[0].is_nan(), "0 * NaN was dropped: {vals:?}");
+        assert!(vals[1].is_nan(), "0 * Inf was dropped: {vals:?}");
+        assert!(a.matmul_naive(&b).unwrap().to_f64s()[0].is_nan());
     }
 
     #[test]

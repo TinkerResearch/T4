@@ -18,6 +18,10 @@ cargo clippy --workspace --all-targets -- -D warnings
   Bump it there and in `python/pyproject.toml` + `python/t4/__init__.py`.
 - The CPU engine is the reference path. CUDA is optional and must always
   degrade to a clear error, never a panic or a fake device.
+- `cargo test --workspace` links `t4-studio`, which needs GTK 3 / WebKitGTK
+  dev packages on Linux (`libgtk-3-dev libwebkit2gtk-4.1-dev`). Without
+  them use `cargo test --workspace --exclude t4-studio`;
+  `scripts/v104_colab_validation.sh` detects this and notes the exclusion.
 
 ## Desktop app (`crates/t4-studio`)
 

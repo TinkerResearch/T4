@@ -61,6 +61,8 @@ pub struct GptBlock {
     pub qlora_dq: Vec<(String, t4_quant::DqScales)>,
     /// v1.0.2 payload-only QLoRA mode (see `TransformerBlock`).
     pub qlora_payload_only: bool,
+    /// The `qlora_dq` halves are already folded (see `TransformerBlock`).
+    pub qlora_dq_folded: bool,
     /// v1.0.2 activation checkpointing.
     pub gradient_checkpointing: bool,
 }
@@ -118,6 +120,7 @@ impl GptBlock {
             qlora: Vec::new(),
             qlora_dq: Vec::new(),
             qlora_payload_only: false,
+            qlora_dq_folded: false,
             gradient_checkpointing: false,
         })
     }

@@ -9,7 +9,7 @@ failure prints the library's own honest error and exits non-zero.
 
 ```console
 $ t4 info
-t4 1.0.3 (rust engine, CPU reference backend)
+t4 1.0.4 (rust engine, CPU reference backend)
 CUDA: not available on this machine (CPU backend active)
 supported architectures (validated end to end): gpt, llama, mistral, qwen
 python: native extension t4_native (Tensor, Var, T4Model, Trainer) — `import t4` after `maturin develop`
@@ -100,6 +100,28 @@ exported model.gguf: 190 tensors, 1234567 parameters, ... tensor bytes, 14 metad
   `model.safetensors`) that `from_pretrained` — Rust or Python — reloads.
 * `--f16` halves the GGUF payload (see [Export](export.md)).
 
+## Strict flags (v1.0.4)
+
+Every subcommand declares the exact flags it accepts. Anything else is an
+error that names the flag — a typo can never turn into a silent default:
+
+```console
+$ t4 train --model ./model --data data.jsonl --assistant-only --epochs 1
+t4: error: invalid argument: unknown flag --assistant-only for `t4 train` (see `t4 train --help`)
+
+$ t4 train --model ./model --data data.jsonl --epochs
+t4: error: invalid argument: flag --epochs needs a value (see `t4 train --help`)
+
+$ t4 train --model ./model data.jsonl
+t4: error: invalid argument: unexpected positional argument 'data.jsonl' for `t4 train` — every input is a flag (see `t4 train --help`)
+```
+
+Before v1.0.4 an unknown flag was parsed as a value flag, so
+`--assistant-only` (the real name is `--assistant-only-loss`) consumed
+`--epochs` as its value and the run continued with the defaults. Boolean
+flags take no value (`--packing`, not `--packing=true`), and
+`t4 <command> --help` prints the usage and exits 0.
+
 ## `t4 bench`
 
 Quick CPU matmul timings at chosen sizes (`--sizes 256,512`); the full
@@ -133,6 +155,15 @@ t4 train \
 ```
 
 Conversational JSONL takes the supervised path (chat template, `-100`
-labels); plain `{"text": ...}` JSONL keeps the original text path. `t4
-export --input ./CELL-3-output/adapter --format hf` exports the adapter.
+labels); plain `{"text": ...}` JSONL keeps the original text path. To merge
+the trained adapter back into a standalone checkpoint:
+
+```bash
+t4 export --model ./CELL-3-base --adapter ./CELL-3-output/adapter \
+          --format safetensors --out ./CELL-3-merged
+```
+
+`--format` accepts `gguf` and `safetensors` only; `--adapter` needs a model
+directory (`--model`/`--input`) to merge into, because an adapter directory
+holds no `config.json` of its own.
 

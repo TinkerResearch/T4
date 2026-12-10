@@ -596,7 +596,8 @@ impl Tokenizer {
             let cur = template.render(&messages[..=i], false, &special)?;
             let delta = cur.strip_prefix(prev.as_str()).ok_or_else(|| {
                 Error::InvalidArgument(
-                    "encode_chat: the chat template changed earlier text while appending a                      message (non-monotonic template); cannot attribute tokens to messages"
+                    "encode_chat: the chat template changed earlier text while appending a message \
+                     (non-monotonic template); cannot attribute tokens to messages"
                         .into(),
                 )
             })?;
@@ -632,7 +633,8 @@ impl Tokenizer {
         }
         if assistant_only && !labels.iter().any(|&l| l != -100) {
             return Err(Error::InvalidArgument(
-                "encode_chat: no assistant tokens survive truncation — the conversation has                  no trainable target (shorten earlier turns or raise max_seq_length)"
+                "encode_chat: no assistant tokens survive truncation — the conversation has no \
+                 trainable target (shorten earlier turns or raise max_seq_length)"
                     .into(),
             ));
         }

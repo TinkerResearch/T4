@@ -8,7 +8,8 @@ use t4_tensor::Tensor;
 use crate::flags::Flags;
 
 pub fn run(args: &[String]) -> Result<()> {
-    let flags = Flags::parse(args, &[]).map_err(t4_core::Error::InvalidArgument)?;
+    let flags =
+        Flags::parse(args, "bench", &[], &["sizes"]).map_err(t4_core::Error::InvalidArgument)?;
     let sizes: Vec<usize> = match flags.get("sizes") {
         None => vec![256, 512],
         Some(s) => s

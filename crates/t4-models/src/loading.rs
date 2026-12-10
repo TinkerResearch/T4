@@ -394,6 +394,7 @@ impl LlamaCausalLM {
                 qlora: Vec::new(),
                 qlora_dq: Vec::new(),
                 qlora_payload_only: false,
+                qlora_dq_folded: false,
                 gradient_checkpointing: false,
             });
         }
@@ -541,6 +542,7 @@ impl GptCausalLM {
                 qlora: Vec::new(),
                 qlora_dq: Vec::new(),
                 qlora_payload_only: false,
+                qlora_dq_folded: false,
                 gradient_checkpointing: false,
             });
         }

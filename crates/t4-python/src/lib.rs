@@ -794,10 +794,11 @@ impl PyModel {
 
     /// Quantize the base to group-wise 4-bit and inject LoRA adapters over
     /// it (the whole base is frozen). `nf4=True` → NF4 codes, else INT4;
-    /// `double_quant=True` quantizes the per-group scales too. Returns the
+    /// `double_quant=True` quantizes the per-group scales too; `dropout`
+    /// is the adapter dropout (same meaning as `enable_lora`). Returns the
     /// adapter count.
     #[allow(clippy::too_many_arguments)] // the QLoRA injection surface (PyO3 signature)
-    #[pyo3(signature = (rank=8, alpha=16.0, group_size=64, nf4=true, double_quant=false, targets=None, seed=7))]
+    #[pyo3(signature = (rank=8, alpha=16.0, group_size=64, nf4=true, double_quant=false, targets=None, seed=7, dropout=0.0))]
     fn enable_qlora(
         &mut self,
         rank: usize,
@@ -807,6 +808,7 @@ impl PyModel {
         double_quant: bool,
         targets: Option<Vec<String>>,
         seed: u64,
+        dropout: f64,
     ) -> PyResult<usize> {
         let scheme = if nf4 {
             FourBitScheme::Nf4
@@ -823,7 +825,7 @@ impl PyModel {
                     alpha,
                     target_modules: targets.unwrap_or_default(),
                     seed,
-                    dropout: 0.0,
+                    dropout,
                 },
                 double_quant,
             },
@@ -1640,12 +1642,51 @@ impl PyTrainer {
 
     /// Validate a checkpoint directory and mark it for the next `train()`
     /// call's auto-recovery. Returns `{step, mode, files, bytes}`.
+    ///
+    /// The trainer resumes from the newest valid `checkpoint-<step>` under
+    /// the directory's parent, so `dir` must be that newest one — otherwise
+    /// the request would silently resume a different step. The error says
+    /// which directory to pass instead.
     fn resume_from_checkpoint<'py>(
         &mut self,
         py: Python<'py>,
         dir: &str,
     ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
-        let info = r(t4_trainer::validate_checkpoint(std::path::Path::new(dir)))?;
+        let path = std::path::Path::new(dir);
+        let info = r(t4_trainer::validate_checkpoint(path))?;
+        let parent = path.parent().ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "resume_from_checkpoint: {dir} has no parent run directory"
+            ))
+        })?;
+        let (latest, errors) = t4_trainer::latest_valid_checkpoint(parent);
+        let same = |a: &std::path::Path, b: &std::path::Path| match (
+            std::fs::canonicalize(a),
+            std::fs::canonicalize(b),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => a == b,
+        };
+        match latest {
+            Some(latest) if same(&latest, path) => {}
+            Some(latest) => {
+                return Err(PyValueError::new_err(format!(
+                    "resume_from_checkpoint: {} is not the newest valid checkpoint under {}; \
+                     train() would resume from {} — pass that directory (or move the newer \
+                     checkpoints away)",
+                    path.display(),
+                    parent.display(),
+                    latest.display()
+                )))
+            }
+            None => {
+                return Err(PyValueError::new_err(format!(
+                    "resume_from_checkpoint: no valid checkpoint-<step> directory under {} ({})",
+                    parent.display(),
+                    errors.join("; ")
+                )))
+            }
+        }
         self.resume_dir = Some(dir.to_string());
         let d = pyo3::types::PyDict::new(py);
         d.set_item("step", info.step)?;

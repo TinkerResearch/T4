@@ -740,23 +740,11 @@ pub fn save_lora_adapter(model: &CausalLM, dir: &str) -> Result<()> {
     // Reconstructable config: rank = A's first dim; alpha = scale * rank
     // (scale = alpha / rank by construction); targets in injection order.
     // The init seed is not serialized — reload overwrites A/B from the
-    // file, so it never matters again.
-    let (alpha, targets) = match model {
-        CausalLM::Llama(m) => lora_block_summary(&m.blocks),
-        CausalLM::Gpt(m) => lora_block_summary(&m.blocks),
-    };
-    let rank = params
-        .iter()
-        .find(|(n, _)| n.ends_with("lora_A.weight"))
-        .map(|(_, v)| v.dims()[0])
+    // file, so it never matters again. Dropout is training-time state and
+    // does not change what the saved weights compute, but recording it
+    // keeps the file honest.
+    let cfg = lora_config(model)
         .ok_or_else(|| Error::InvalidArgument("adapter set lacks an lora_A".into()))?;
-    let cfg = LoraConfig {
-        rank,
-        alpha,
-        target_modules: targets,
-        seed: 0,
-        dropout: 0.0,
-    };
     let json = serde_json::to_string_pretty(&cfg)
         .map_err(|e| Error::Serde(format!("lora config: {e}")))?;
     std::fs::write(dir_path.join(ADAPTER_CONFIG_FILE), json)
@@ -764,18 +752,48 @@ pub fn save_lora_adapter(model: &CausalLM, dir: &str) -> Result<()> {
     Ok(())
 }
 
-/// `(alpha, targets)` readable from the first block's adapters (they share
-/// the injection config by construction).
-fn lora_block_summary<B: BlockLora>(blocks: &[B]) -> (f64, Vec<String>) {
-    let first = blocks
-        .first()
-        .and_then(|b| b.adapter_list().first().cloned())
-        .expect("model with adapters has a first block with adapters");
-    let targets = blocks
-        .first()
-        .map(|b| b.adapter_list().iter().map(|(t, _)| t.clone()).collect())
-        .unwrap_or_default();
-    (first.1.scale * first.1.a.dims()[0] as f64, targets)
+/// The adapter configuration currently injected into `model`: rank from
+/// `A`, alpha from `scale * rank`, the target list and the dropout, all
+/// read from the first block that carries adapters (they share the
+/// injection config by construction). `None` when no adapters are present.
+///
+/// This is the in-memory twin of `adapter_config.json`, and the way a
+/// resume checks that the checkpoint and the freshly injected adapters
+/// describe the same function.
+pub fn lora_config(model: &CausalLM) -> Option<LoraConfig> {
+    let params = model.lora_parameters();
+    let rank = params
+        .iter()
+        .find(|(n, _)| n.ends_with("lora_A.weight"))
+        .map(|(_, v)| v.dims()[0])?;
+    let (alpha, target_modules, dropout) = match model {
+        CausalLM::Llama(m) => lora_block_summary(&m.blocks)?,
+        CausalLM::Gpt(m) => lora_block_summary(&m.blocks)?,
+    };
+    Some(LoraConfig {
+        rank,
+        alpha,
+        target_modules,
+        seed: 0,
+        dropout,
+    })
+}
+
+/// `(alpha, targets, dropout)` readable from the first block that carries
+/// adapters.
+fn lora_block_summary<B: BlockLora>(blocks: &[B]) -> Option<(f64, Vec<String>, f64)> {
+    let block = blocks.iter().find(|b| !b.adapter_list().is_empty())?;
+    let (_, first) = block.adapter_list().first()?;
+    let targets = block
+        .adapter_list()
+        .iter()
+        .map(|(t, _)| t.clone())
+        .collect();
+    Some((
+        first.scale * first.a.dims()[0] as f64,
+        targets,
+        first.dropout,
+    ))
 }
 
 /// Reload a saved adapter directory into a **fresh copy of the same base
