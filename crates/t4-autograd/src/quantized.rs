@@ -17,10 +17,39 @@
 //! at a time (the transient is dropped as soon as the gradient is formed).
 //! Gradient-checked against a full-precision linear in the tests.
 
-use t4_core::{DType, Error, Result};
-use t4_quant::{dequantize_4bit, linear_4bit as q_linear, Quantized4};
+use t4_core::{DType, Device, Error, Result};
+use t4_quant::{dequantize_4bit, linear_4bit as q_linear, FourBitScheme, Quantized4};
+use t4_tensor::{Storage, Tensor};
 
 use crate::var::{History, Var};
+
+/// Dequantize `w` straight onto `device` with the CUDA dequant kernel.
+///
+/// The packed payload and its group scales are the only things uploaded;
+/// the dense f32 weight exists on the device only for the duration of one
+/// GEMM (the same transient the CPU path creates).
+fn dequantize_4bit_device(w: &Quantized4, device: Device) -> Result<Tensor> {
+    if w.scheme != FourBitScheme::Nf4 {
+        return Err(Error::NotImplemented(format!(
+            "linear_4bit on CUDA supports the NF4 grid only (kernel `dequant_nf4_f32`);              this weight is {:?} — run it on the CPU or re-quantize to NF4",
+            w.scheme
+        )));
+    }
+    let payload = match w.payload.storage() {
+        Storage::U8(v) => v,
+        other => {
+            return Err(Error::DtypeMismatch {
+                expected: DType::U8,
+                actual: other.dtype(),
+                context: "linear_4bit: the packed payload must be U8".into(),
+            })
+        }
+    };
+    let scales: Vec<f32> = w.scales.to_f64s().iter().map(|&v| v as f32).collect();
+    let backend = t4_tensor::device_backend()?;
+    let buf = backend.dequant_nf4(device, payload, &scales, w.rows, w.cols, w.group_size)?;
+    Tensor::from_cuda(buf, t4_core::Shape::new(vec![w.rows, w.cols])?)
+}
 
 /// `y = x @ dequant(W_q)ᵀ` computed directly from the packed payload.
 ///
@@ -32,6 +61,9 @@ pub fn linear_4bit(x: &Var, w: &Quantized4) -> Result<Var> {
             "linear_4bit: x must be [n, in], got {:?}",
             x.dims()
         )));
+    }
+    if x.data().is_cuda() {
+        return linear_4bit_on_device(x, w);
     }
     let mut out = q_linear(&x.data(), w)?;
     if out.dtype() != x.dtype() {
@@ -65,6 +97,40 @@ pub fn linear_4bit(x: &Var, w: &Quantized4) -> Result<Var> {
             } else {
                 dx.to_dtype(x_dtype)?
             };
+            Ok(vec![Some(dx)])
+        }),
+    };
+    Ok(Var::from_parts(out, true, Some(hist)))
+}
+
+/// Device variant: dequantize on the GPU, then a device GEMM.
+fn linear_4bit_on_device(x: &Var, w: &Quantized4) -> Result<Var> {
+    let device = x.data().device();
+    if x.dims()[1] != w.cols {
+        return Err(Error::ShapeMismatch {
+            expected: vec![x.dims()[0], w.cols],
+            actual: x.dims().to_vec(),
+            context: "linear_4bit: x [n, in] must match the weight's cols".into(),
+        });
+    }
+    let dq = dequantize_4bit_device(w, device)?;
+    // x [n, in] @ dq^T [in, out] -> [n, out]
+    let out = x.data().matmul(&dq.transpose(0, 1)?)?;
+    if !x.requires_grad() {
+        return Ok(Var::from_tensor(out, false));
+    }
+    let n = x.dims()[0];
+    let w = w.clone();
+    let hist = History {
+        parents: vec![x.clone()],
+        backward: Box::new(move |g| {
+            let g2 = if g.shape().rank() == 2 {
+                g.clone()
+            } else {
+                g.reshape(vec![n, w.rows])?
+            };
+            let dq = dequantize_4bit_device(&w, g2.device())?;
+            let dx = g2.matmul(&dq)?; // [n, out] @ [out, in] = [n, in]
             Ok(vec![Some(dx)])
         }),
     };

@@ -1,6 +1,6 @@
 //! CUDA contexts: creation, current-thread binding, memory info.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use t4_core::Result;
 
@@ -12,6 +12,14 @@ pub(crate) struct CtxInner {
     pub(crate) info: CudaDeviceInfo,
     pub(crate) ctx: CUcontext,
 }
+
+// A CUDA context handle is process-global, not thread-affine: every
+// operation binds it to the calling thread with `cuCtxSetCurrent` before it
+// touches device memory. Device memory itself is shared, so buffers can
+// cross threads safely as long as each operation re-binds (which every
+// `t4-cuda` entry point does).
+unsafe impl Send for CtxInner {}
+unsafe impl Sync for CtxInner {}
 
 impl Drop for CtxInner {
     fn drop(&mut self) {
@@ -33,7 +41,7 @@ impl Drop for CtxInner {
 /// (`cuCtxSetCurrent`), so buffers and copies are self-contained.
 #[derive(Clone)]
 pub struct CudaContext {
-    pub(crate) inner: Rc<CtxInner>,
+    pub(crate) inner: Arc<CtxInner>,
 }
 
 impl CudaContext {
@@ -51,7 +59,7 @@ impl CudaContext {
         let mut ctx: CUcontext = std::ptr::null_mut();
         unsafe { check((d.cu_ctx_create)(&mut ctx, 0, dev))? };
         Ok(CudaContext {
-            inner: Rc::new(CtxInner { info, ctx }),
+            inner: Arc::new(CtxInner { info, ctx }),
         })
     }
 

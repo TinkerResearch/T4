@@ -66,7 +66,11 @@ where
             // (zeros when f ignores its input — the mathematical answer).
             let gx = match x2.grad() {
                 Some(t) => t,
-                None => Tensor::zeros(x2.data().shape().clone(), x2.dtype())?,
+                None => Tensor::zeros_on(
+                    x2.data().device(),
+                    x2.data().shape().clone(),
+                    x2.data().dtype(),
+                )?,
             };
             Ok(vec![Some(gx)])
         }),
@@ -108,7 +112,11 @@ where
             }
             let gx = match x2.grad() {
                 Some(t) => t,
-                None => Tensor::zeros(x2.data().shape().clone(), x2.dtype())?,
+                None => Tensor::zeros_on(
+                    x2.data().device(),
+                    x2.data().shape().clone(),
+                    x2.data().dtype(),
+                )?,
             };
             Ok(vec![Some(gx)])
         }),

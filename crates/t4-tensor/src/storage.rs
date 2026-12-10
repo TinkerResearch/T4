@@ -1,6 +1,10 @@
-//! Typed, reference-counted host storage for tensors.
+//! Typed, reference-counted storage for tensors (host, plus a device variant).
+
+use std::sync::Arc;
 
 use t4_core::{Bf16, DType, F16};
+
+use crate::device::CudaStorage;
 
 /// Contiguous host storage holding one element per entry, keyed by dtype.
 ///
@@ -17,6 +21,8 @@ pub enum Storage {
     I32(Vec<i32>),
     I8(Vec<i8>),
     U8(Vec<u8>),
+    /// Device-resident f32 storage (the CUDA engine's tensor backing).
+    Cuda(Arc<CudaStorage>),
 }
 
 impl Storage {
@@ -45,6 +51,7 @@ impl Storage {
             Storage::I32(v) => v.len(),
             Storage::I8(v) => v.len(),
             Storage::U8(v) => v.len(),
+            Storage::Cuda(c) => c.buffer().len(),
         }
     }
 
@@ -63,6 +70,28 @@ impl Storage {
             Storage::I32(_) => DType::I32,
             Storage::I8(_) => DType::I8,
             Storage::U8(_) => DType::U8,
+            Storage::Cuda(_) => DType::F32,
+        }
+    }
+
+    /// True for device-resident storage.
+    pub fn is_cuda(&self) -> bool {
+        matches!(self, Storage::Cuda(_))
+    }
+
+    /// The device storage, when this is a device buffer.
+    pub fn cuda(&self) -> Option<&Arc<CudaStorage>> {
+        match self {
+            Storage::Cuda(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// The device this storage lives on.
+    pub fn device(&self) -> t4_core::Device {
+        match self {
+            Storage::Cuda(c) => c.buffer().device(),
+            _ => t4_core::Device::Cpu,
         }
     }
 
@@ -78,6 +107,7 @@ impl Storage {
             Storage::I32(v) => v[i] as f64,
             Storage::I8(v) => v[i] as f64,
             Storage::U8(v) => v[i] as f64,
+            Storage::Cuda(c) => c.host()[i] as f64,
         }
     }
 
@@ -92,6 +122,7 @@ impl Storage {
             Storage::I32(v) => v[i] as i64,
             Storage::I8(v) => v[i] as i64,
             Storage::U8(v) => v[i] as i64,
+            Storage::Cuda(c) => c.host()[i] as i64,
         }
     }
 
@@ -130,7 +161,9 @@ impl Storage {
         }
     }
 
-    /// Direct f32 slice access when the storage is F32.
+    /// Direct f32 slice access when the storage is F32 (host only: a
+    /// device buffer's values live in device memory, read them through
+    /// `to_f32s`).
     pub fn as_f32_slice(&self) -> Option<&[f32]> {
         match self {
             Storage::F32(v) => Some(v),

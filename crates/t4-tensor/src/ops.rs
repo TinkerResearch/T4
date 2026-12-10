@@ -6,6 +6,7 @@
 
 use t4_core::{bcast_strides, broadcast_shapes, DType, Error, Result, Shape};
 
+use crate::device::{device_backend, require_same_device, BinaryOp, UnaryOp};
 use crate::tensor::Tensor;
 
 impl Tensor {
@@ -13,6 +14,7 @@ impl Tensor {
     fn binary_impl(
         &self,
         other: &Tensor,
+        op: BinaryOp,
         f: impl Fn(f64, f64) -> f64,
         opname: &str,
     ) -> Result<Tensor> {
@@ -34,6 +36,20 @@ impl Tensor {
             });
         }
         let out_dims = broadcast_shapes(self.dims(), other.dims())?;
+        if self.is_cuda() || other.is_cuda() {
+            require_same_device(self.device(), other.device(), opname)?;
+            let backend = device_backend()?;
+            let a = self.to_layout_contiguous()?;
+            let b = other.to_layout_contiguous()?;
+            let sa = bcast_strides(a.dims(), &out_dims)?;
+            let sb = bcast_strides(b.dims(), &out_dims)?;
+            let mut a_view = a.device_view()?;
+            a_view.strides = &sa;
+            let mut b_view = b.device_view()?;
+            b_view.strides = &sb;
+            let buf = backend.binary(op, &a_view, &b_view, &out_dims)?;
+            return Tensor::from_cuda(buf, Shape::new(out_dims)?);
+        }
         let a = self.to_layout_contiguous()?;
         let b = other.to_layout_contiguous()?;
         let sa = bcast_strides(a.dims(), &out_dims)?;
@@ -89,12 +105,26 @@ impl Tensor {
         )
     }
 
-    fn unary_impl(&self, f: impl Fn(f64) -> f64, opname: &str) -> Result<Tensor> {
+    fn unary_impl(
+        &self,
+        op: UnaryOp,
+        scalar: f64,
+        lo: f64,
+        hi: f64,
+        f: impl Fn(f64) -> f64,
+        opname: &str,
+    ) -> Result<Tensor> {
         if !self.dtype().is_float() {
             return Err(Error::UnsupportedDtype {
                 dtype: self.dtype(),
                 context: format!("{opname} supports float dtypes"),
             });
+        }
+        if self.is_cuda() {
+            let backend = device_backend()?;
+            let a = self.to_contiguous()?;
+            let buf = backend.unary(op, &a.device_view()?, scalar, lo, hi)?;
+            return Tensor::from_cuda(buf, self.shape.clone());
         }
         let n = self.numel();
         let mut out = Vec::with_capacity(n);
@@ -111,38 +141,38 @@ impl Tensor {
 
     /// Elementwise `self + other` (broadcast).
     pub fn add(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary_impl(other, |a, b| a + b, "add")
+        self.binary_impl(other, BinaryOp::Add, |a, b| a + b, "add")
     }
     /// Elementwise `self - other` (broadcast).
     pub fn sub(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary_impl(other, |a, b| a - b, "sub")
+        self.binary_impl(other, BinaryOp::Sub, |a, b| a - b, "sub")
     }
     /// Elementwise `self * other` (broadcast).
     pub fn mul(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary_impl(other, |a, b| a * b, "mul")
+        self.binary_impl(other, BinaryOp::Mul, |a, b| a * b, "mul")
     }
     /// Elementwise `self / other` (broadcast).
     pub fn div(&self, other: &Tensor) -> Result<Tensor> {
-        self.binary_impl(other, |a, b| a / b, "div")
+        self.binary_impl(other, BinaryOp::Div, |a, b| a / b, "div")
     }
 
     // ---- scalar ----
 
     /// `self + scalar`.
     pub fn add_scalar(&self, v: f64) -> Result<Tensor> {
-        self.unary_impl(|x| x + v, "add_scalar")
+        self.unary_impl(UnaryOp::AddScalar, v, 0.0, 0.0, |x| x + v, "add_scalar")
     }
     /// `self - scalar`.
     pub fn sub_scalar(&self, v: f64) -> Result<Tensor> {
-        self.unary_impl(|x| x - v, "sub_scalar")
+        self.unary_impl(UnaryOp::SubScalar, v, 0.0, 0.0, |x| x - v, "sub_scalar")
     }
     /// `scalar - self`.
     pub fn rsub_scalar(&self, v: f64) -> Result<Tensor> {
-        self.unary_impl(|x| v - x, "rsub_scalar")
+        self.unary_impl(UnaryOp::RsubScalar, v, 0.0, 0.0, |x| v - x, "rsub_scalar")
     }
     /// `self * scalar`.
     pub fn mul_scalar(&self, v: f64) -> Result<Tensor> {
-        self.unary_impl(|x| x * v, "mul_scalar")
+        self.unary_impl(UnaryOp::MulScalar, v, 0.0, 0.0, |x| x * v, "mul_scalar")
     }
     /// `self / scalar`.
     pub fn div_scalar(&self, v: f64) -> Result<Tensor> {
@@ -151,39 +181,46 @@ impl Tensor {
                 "div_scalar: division by zero".into(),
             ));
         }
-        self.unary_impl(|x| x / v, "div_scalar")
+        self.unary_impl(UnaryOp::DivScalar, v, 0.0, 0.0, |x| x / v, "div_scalar")
     }
 
     // ---- unary ----
 
     /// Negation.
     pub fn neg(&self) -> Result<Tensor> {
-        self.unary_impl(|x| -x, "neg")
+        self.unary_impl(UnaryOp::Neg, 0.0, 0.0, 0.0, |x| -x, "neg")
     }
     /// Absolute value.
     pub fn abs(&self) -> Result<Tensor> {
-        self.unary_impl(|x| x.abs(), "abs")
+        self.unary_impl(UnaryOp::Abs, 0.0, 0.0, 0.0, |x| x.abs(), "abs")
     }
     /// Natural exponential.
     pub fn exp(&self) -> Result<Tensor> {
-        self.unary_impl(|x| x.exp(), "exp")
+        self.unary_impl(UnaryOp::Exp, 0.0, 0.0, 0.0, |x| x.exp(), "exp")
     }
     /// Natural logarithm (errors on non-positive input by producing NaN —
     /// checked variant `log_checked` exists for loss computation).
     pub fn log(&self) -> Result<Tensor> {
-        self.unary_impl(|x| x.ln(), "log")
+        self.unary_impl(UnaryOp::Log, 0.0, 0.0, 0.0, |x| x.ln(), "log")
     }
     /// Square root.
     pub fn sqrt(&self) -> Result<Tensor> {
-        self.unary_impl(|x| x.sqrt(), "sqrt")
+        self.unary_impl(UnaryOp::Sqrt, 0.0, 0.0, 0.0, |x| x.sqrt(), "sqrt")
     }
     /// Hyperbolic tangent.
     pub fn tanh(&self) -> Result<Tensor> {
-        self.unary_impl(|x| x.tanh(), "tanh")
+        self.unary_impl(UnaryOp::Tanh, 0.0, 0.0, 0.0, |x| x.tanh(), "tanh")
     }
     /// Logistic sigmoid.
     pub fn sigmoid(&self) -> Result<Tensor> {
-        self.unary_impl(|x| 1.0 / (1.0 + (-x).exp()), "sigmoid")
+        self.unary_impl(
+            UnaryOp::Sigmoid,
+            0.0,
+            0.0,
+            0.0,
+            |x| 1.0 / (1.0 + (-x).exp()),
+            "sigmoid",
+        )
     }
     /// Stable log-sigmoid `log σ(x) = -log(1 + e^{-x})` (Phase 10 — the
     /// Bradley-Terry / DPO loss core), computed in the two-branch form
@@ -191,6 +228,10 @@ impl Tensor {
     /// inputs, no overflow, no underflow-induced `-inf`.
     pub fn log_sigmoid(&self) -> Result<Tensor> {
         self.unary_impl(
+            UnaryOp::LogSigmoid,
+            0.0,
+            0.0,
+            0.0,
             |x| {
                 if x >= 0.0 {
                     -((1.0 + (-x).exp()).ln())
@@ -214,7 +255,7 @@ impl Tensor {
                 "clamp: lower bound {lo} exceeds upper bound {hi}"
             )));
         }
-        self.unary_impl(|x| x.clamp(lo, hi), "clamp")
+        self.unary_impl(UnaryOp::Clamp, 0.0, lo, hi, |x| x.clamp(lo, hi), "clamp")
     }
 }
 

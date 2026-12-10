@@ -51,6 +51,8 @@ pub(crate) struct Driver {
         unsafe extern "system" fn(dst: CUdeviceptr, src: *const c_void, bytes: usize) -> CUresult,
     pub cu_memcpy_dtoh:
         unsafe extern "system" fn(dst: *mut c_void, src: CUdeviceptr, bytes: usize) -> CUresult,
+    pub cu_memcpy_dtod:
+        unsafe extern "system" fn(dst: CUdeviceptr, src: CUdeviceptr, bytes: usize) -> CUresult,
     pub cu_memset_d32:
         unsafe extern "system" fn(dst: CUdeviceptr, value: u32, count: usize) -> CUresult,
     pub cu_mem_alloc_host:
@@ -195,6 +197,11 @@ fn load_driver() -> Result<Driver> {
             unsafe extern "system" fn(*mut c_void, CUdeviceptr, usize) -> CUresult,
             "cuMemcpyDtoH_v2",
             "cuMemcpyDtoH"
+        ),
+        cu_memcpy_dtod: sym!(
+            unsafe extern "system" fn(CUdeviceptr, CUdeviceptr, usize) -> CUresult,
+            "cuMemcpyDtoD_v2",
+            "cuMemcpyDtoD"
         ),
         cu_memset_d32: sym!(
             unsafe extern "system" fn(CUdeviceptr, u32, usize) -> CUresult,

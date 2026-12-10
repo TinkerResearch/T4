@@ -9,9 +9,11 @@
 //! T4 actually runs (Llama-family and GPT-2, see [`gpt`]), and owns the
 //! greedy-generation loop shared by both.
 
+use std::collections::HashSet;
+
 use t4_autograd::nn as ann;
 use t4_autograd::{ops as aops, Var};
-use t4_core::{DType, Error, Result};
+use t4_core::{DType, Device, Error, Result};
 use t4_tensor::Tensor;
 
 use crate::gpt::GptCausalLM;
@@ -130,6 +132,41 @@ impl CausalLM {
             CausalLM::Llama(m) => m.named_parameters(),
             CausalLM::Gpt(m) => m.named_parameters(),
         }
+    }
+
+    /// Move every parameter (and LoRA adapter) to `device`, in place.
+    ///
+    /// Returns the number of parameters actually moved. This is how the
+    /// device-resident training path starts: load/inject on the host, then
+    /// move once, before the trainer loop. Moving to CUDA requires
+    /// `t4_kernels::install_gpu_backend()`; without it the call reports the
+    /// missing backend instead of pretending.
+    pub fn to_device(&mut self, device: Device) -> Result<usize> {
+        let mut params = self.named_parameters();
+        params.extend(self.lora_parameters());
+        let mut seen = HashSet::new();
+        let mut moved = 0usize;
+        for (_, var) in params {
+            if !seen.insert(var.id()) {
+                continue;
+            }
+            if var.data().device() == device {
+                continue;
+            }
+            let t = var.data().to_device(device)?;
+            var.set_data(t)?;
+            moved += 1;
+        }
+        Ok(moved)
+    }
+
+    /// The device the model's parameters live on (the first parameter's
+    /// device; all parameters always share one device).
+    pub fn device(&self) -> Device {
+        self.named_parameters()
+            .first()
+            .map(|(_, v)| v.data().device())
+            .unwrap_or(Device::Cpu)
     }
 
     /// The config the model was built from.

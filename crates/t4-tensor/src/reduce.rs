@@ -6,6 +6,7 @@
 
 use t4_core::{Error, Result, Shape};
 
+use crate::device::{device_backend, ReduceOp};
 use crate::tensor::Tensor;
 
 impl Tensor {
@@ -18,6 +19,11 @@ impl Tensor {
                 acc += self.storage().get_i64(self.flat_offset(i));
             }
             return Tensor::from_storage(crate::Storage::I64(vec![acc]), Shape::scalar());
+        }
+        if self.is_cuda() {
+            let backend = device_backend()?;
+            let buf = backend.reduce(ReduceOp::Sum, &self.device_view()?, None)?;
+            return Tensor::from_cuda(buf, Shape::scalar());
         }
         let acc: f64 = self.to_f64s().iter().sum();
         Tensor::from_storage(
@@ -33,6 +39,11 @@ impl Tensor {
                 dtype: self.dtype(),
                 context: "mean_all is defined for float dtypes".into(),
             });
+        }
+        if self.is_cuda() {
+            let backend = device_backend()?;
+            let buf = backend.reduce(ReduceOp::Mean, &self.device_view()?, None)?;
+            return Tensor::from_cuda(buf, Shape::scalar());
         }
         let s = self.sum_all()?;
         let v = s.item_f64()? / self.numel() as f64;
@@ -69,6 +80,12 @@ impl Tensor {
                 Shape::scalar(),
             );
         }
+        if self.is_cuda() {
+            let backend = device_backend()?;
+            let op = if is_max { ReduceOp::Max } else { ReduceOp::Min };
+            let buf = backend.reduce(op, &self.device_view()?, None)?;
+            return Tensor::from_cuda(buf, Shape::scalar());
+        }
         let vals = self.to_f64s();
         let best = if is_max {
             vals.iter().copied().fold(f64::NAN, f64::max)
@@ -95,6 +112,18 @@ impl Tensor {
         let axis_dim = dims[axis];
         let suf: usize = dims[axis + 1..].iter().product::<usize>().max(1); // stride of axis
         let block = axis_dim * suf;
+
+        if t.is_cuda() {
+            let mut out_dims = dims.to_vec();
+            if keepdim {
+                out_dims[axis] = 1;
+            } else {
+                out_dims.remove(axis);
+            }
+            let backend = device_backend()?;
+            let buf = backend.reduce(ReduceOp::Sum, &t.device_view()?, Some(axis))?;
+            return Tensor::from_cuda(buf, Shape::new(out_dims)?);
+        }
 
         let mut out_dims = dims.to_vec();
         if keepdim {
@@ -163,6 +192,11 @@ impl Tensor {
         } else {
             out_dims.remove(axis);
         }
+        if t.is_cuda() {
+            let backend = device_backend()?;
+            let buf = backend.reduce(ReduceOp::Max, &t.device_view()?, Some(axis))?;
+            return Tensor::from_cuda(buf, Shape::new(out_dims)?);
+        }
         let out_numel: usize = out_dims.iter().product::<usize>().max(1);
         let mut acc = vec![f64::NEG_INFINITY; out_numel];
         for flat in 0..t.numel() {
@@ -184,6 +218,14 @@ impl Tensor {
             return Err(Error::UnsupportedDtype {
                 dtype: self.dtype(),
                 context: "argmax is defined for float dtypes".into(),
+            });
+        }
+        if self.is_cuda() {
+            return Err(Error::UnsupportedDevice {
+                device: self.device(),
+                context: "argmax is not implemented on device tensors yet (greedy decoding \
+                          is a CPU path); download with to_device(Device::Cpu) first"
+                    .into(),
             });
         }
         let vals = self.to_f64s();
@@ -211,6 +253,14 @@ impl Tensor {
             });
         }
         let axis = rank - 1;
+        if self.is_cuda() {
+            let t = self.to_contiguous()?;
+            let dim = t.dims()[axis];
+            let rows = t.numel() / dim;
+            let backend = device_backend()?;
+            let buf = backend.softmax(&t.device_view()?, rows, dim)?;
+            return Tensor::from_cuda(buf, self.shape.clone());
+        }
         let m = self.max_axis(axis, true)?;
         let e = self.sub(&m)?.exp()?;
         let s = e.sum_axis(axis, true)?;
@@ -288,6 +338,14 @@ impl Tensor {
                 "gather_log_softmax: empty logits".into(),
             ));
         }
+        if self.is_cuda() {
+            return Err(Error::UnsupportedDevice {
+                device: self.device(),
+                context: "gather_log_softmax is not implemented on device tensors yet; the \
+                          training losses use the fused device cross-entropy instead"
+                    .into(),
+            });
+        }
         let lvals = self.to_contiguous()?.to_f64s();
         let tvals = targets.to_contiguous()?.to_f64s();
         let mut out = Vec::with_capacity(rows);
@@ -363,6 +421,15 @@ impl Tensor {
 
         let mut out_dims = src.dims().to_vec();
         out_dims[axis] = times;
+        if src.is_cuda() {
+            let mut strides = src.strides().to_vec();
+            strides[axis] = 0;
+            let mut view = src.device_view()?;
+            view.strides = &strides;
+            let backend = device_backend()?;
+            let buf = backend.copy(&view, &out_dims)?;
+            return Tensor::from_cuda(buf, Shape::new(out_dims)?);
+        }
         let out_numel: usize = out_dims.iter().product();
         let src_strides = src.strides().to_vec();
         let mut out = Vec::with_capacity(out_numel);
@@ -413,6 +480,11 @@ impl Tensor {
         let src_strides = src.strides().to_vec();
         let mut out_dims = src.dims().to_vec();
         out_dims[axis] *= times;
+        if src.is_cuda() {
+            let backend = device_backend()?;
+            let buf = backend.tile_axis(&src.device_view()?, axis, times)?;
+            return Tensor::from_cuda(buf, Shape::new(out_dims)?);
+        }
         let out_numel: usize = out_dims.iter().product();
         let mut out = Vec::with_capacity(out_numel);
         let mut idx = vec![0usize; out_dims.len()];

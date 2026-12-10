@@ -1,7 +1,7 @@
 //! GPU memory buffers: alloc / free / copy / fill, plus host transfers.
 
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use t4_core::{DType, Error, Result, Shape};
 use t4_tensor::{Storage, Tensor};
@@ -75,11 +75,41 @@ fn byte_tensor_bytes(t: &Tensor) -> Result<Option<Vec<u8>>> {
 ///
 /// Freed on drop (context re-bound before `cuMemFree`). The buffer keeps
 /// the [`CudaContext`] alive via `Rc`.
-pub struct CudaBuffer {
-    ctx: Rc<crate::context::CtxInner>,
+/// One `cuMemAlloc` allocation, shared by every buffer view over it.
+struct Allocation {
+    ctx: Arc<crate::context::CtxInner>,
     ptr: CUdeviceptr,
     len_bytes: usize,
 }
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        // Best effort free; the driver cleans up with the context anyway.
+        unsafe {
+            if let Ok(d) = driver() {
+                let _ = (d.cu_ctx_set_current)(self.ctx.ctx);
+                if (d.cu_mem_free)(self.ptr) == 0 {
+                    record_free(self.len_bytes);
+                }
+            }
+        }
+    }
+}
+
+/// A byte range of a GPU allocation (an owned handle; views share the
+/// allocation through an `Arc`, so slicing never copies).
+pub struct CudaBuffer {
+    alloc: Arc<Allocation>,
+    ptr: CUdeviceptr,
+    len_bytes: usize,
+}
+
+// See the `CtxInner` note: device memory is not thread-affine and every
+// operation binds the owning context first. Kernel launches are synchronous
+// (the launch wrappers synchronize), so a buffer can be shared across
+// threads without data races in the T4 engine.
+unsafe impl Send for CudaBuffer {}
+unsafe impl Sync for CudaBuffer {}
 
 impl CudaBuffer {
     /// Allocate `bytes` on the context's device (error includes free/total
@@ -109,7 +139,11 @@ impl CudaBuffer {
         }
         record_alloc(bytes);
         Ok(CudaBuffer {
-            ctx: Rc::clone(&ctx.inner),
+            alloc: Arc::new(Allocation {
+                ctx: Arc::clone(&ctx.inner),
+                ptr,
+                len_bytes: bytes,
+            }),
             ptr,
             len_bytes: bytes,
         })
@@ -120,16 +154,43 @@ impl CudaBuffer {
         self.ptr
     }
 
+    /// The device this buffer is allocated on.
+    pub fn device(&self) -> t4_core::Device {
+        self.alloc.ctx.info.device()
+    }
+
     /// Allocation size in bytes.
     pub fn len_bytes(&self) -> usize {
         self.len_bytes
+    }
+
+    /// A view of `len_bytes` starting `byte_offset` into this buffer
+    /// (shares the allocation; no copy).
+    pub fn sub(&self, byte_offset: usize, len_bytes: usize) -> Result<CudaBuffer> {
+        if !byte_offset.is_multiple_of(4) || !len_bytes.is_multiple_of(4) {
+            return Err(Error::InvalidArgument(
+                "CudaBuffer::sub: offsets must be 4-byte aligned".into(),
+            ));
+        }
+        if byte_offset + len_bytes > self.len_bytes {
+            return Err(Error::InvalidArgument(format!(
+                "CudaBuffer::sub: range [{byte_offset}, {}) exceeds the buffer's {} bytes",
+                byte_offset + len_bytes,
+                self.len_bytes
+            )));
+        }
+        Ok(CudaBuffer {
+            alloc: Arc::clone(&self.alloc),
+            ptr: self.ptr + byte_offset as u64,
+            len_bytes,
+        })
     }
 
     /// Bind the buffer's context to the calling thread (public so kernel
     /// launch wrappers can guarantee the right context before a launch).
     pub fn bind(&self) -> Result<()> {
         let d = driver()?;
-        unsafe { check((d.cu_ctx_set_current)(self.ctx.ctx)) }
+        unsafe { check((d.cu_ctx_set_current)(self.alloc.ctx.ctx)) }
     }
 
     /// Copy host -> device.
@@ -170,6 +231,20 @@ impl CudaBuffer {
                 self.len_bytes,
             ))
         }
+    }
+
+    /// Copy device -> device (same byte length).
+    pub fn copy_from_device(&self, src: &CudaBuffer) -> Result<()> {
+        if src.len_bytes != self.len_bytes {
+            return Err(Error::ShapeMismatch {
+                expected: vec![self.len_bytes],
+                actual: vec![src.len_bytes],
+                context: "copy_from_device: byte counts must match".into(),
+            });
+        }
+        self.bind()?;
+        let d = driver()?;
+        unsafe { check((d.cu_memcpy_dtod)(self.ptr, src.ptr, self.len_bytes)) }
     }
 
     /// Fill every 32-bit word with a value (works for f32 fills because the
@@ -260,20 +335,6 @@ impl CudaBuffer {
             .map(|c| f32::from_le_bytes(*c))
             .collect();
         Tensor::from_f32s(f32s, Shape::new(vec![n])?)
-    }
-}
-
-impl Drop for CudaBuffer {
-    fn drop(&mut self) {
-        // Best effort free; the driver cleans up with the context anyway.
-        unsafe {
-            if let Ok(d) = driver() {
-                let _ = (d.cu_ctx_set_current)(self.ctx.ctx);
-                if (d.cu_mem_free)(self.ptr) == 0 {
-                    record_free(self.len_bytes);
-                }
-            }
-        }
     }
 }
 

@@ -17,6 +17,7 @@
 //!
 //! The GPU counterpart lives in `t4-cuda` / `t4-kernels`.
 
+pub mod device;
 pub mod matmul;
 pub mod nn;
 pub mod ops;
@@ -24,5 +25,9 @@ pub mod reduce;
 pub mod storage;
 pub mod tensor;
 
+pub use device::{
+    device_backend, device_backend_installed, set_device_backend, AdamwParams, BinaryOp,
+    CudaStorage, DeviceBackend, DeviceBuffer, DeviceView, ReduceOp, UnaryOp,
+};
 pub use storage::Storage;
 pub use tensor::Tensor;

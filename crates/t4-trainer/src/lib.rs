@@ -1702,7 +1702,7 @@ pub fn restore_checkpoint<O: AdamLike>(
         } else {
             tensor.to_dtype(var.dtype())?
         };
-        var.set_data(t)?;
+        install_param(&var, t)?;
         covered.insert(name.clone());
     }
     for name in by_name.keys() {
@@ -1724,6 +1724,14 @@ pub fn restore_checkpoint<O: AdamLike>(
         .map_err(|e| Error::Serde(format!("trainer_state: {e}")))?;
     checkpoint::validate_runtime_state(dir, &state, &state.config)?;
     Ok(state)
+}
+
+/// Install a checkpoint tensor as a parameter's data, keeping the
+/// parameter on its current device (a CUDA model must stay CUDA after a
+/// restore; the checkpoint itself is host-side safetensors).
+fn install_param(var: &Var, t: Tensor) -> Result<()> {
+    let t = t.to_device(var.data().device())?;
+    var.set_data(t)
 }
 
 /// Save a **LoRA-mode** training checkpoint (Phase 6): the adapter
@@ -1831,7 +1839,7 @@ pub fn restore_lora_checkpoint<O: AdamLike>(
         } else {
             tensor.to_dtype(var.dtype())?
         };
-        var.set_data(t)?;
+        install_param(&var, t)?;
         covered.insert(name.clone());
     }
     for name in by_name.keys() {
@@ -2085,7 +2093,7 @@ pub fn restore_distributed_checkpoint<O: AdamLike>(
         } else {
             tensor.to_dtype(var.dtype())?
         };
-        var.set_data(t)?;
+        install_param(&var, t)?;
         covered.insert(name.clone());
     }
     for name in by_name.keys() {
